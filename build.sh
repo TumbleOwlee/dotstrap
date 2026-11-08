@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the development image of the Dockerfile with settings chosen on the terminal:
-# Debian version, user, image tag and the modules to install. Needs docker with BuildKit.
+# distribution, user, image tag and the modules to install. Needs docker with BuildKit.
 
 set -euo pipefail
 
@@ -20,11 +20,13 @@ function die {
     exit 1
 }
 
-# Print "name<TAB>desc<TAB>1|0" for every module that can be chosen for the image,
-# 1 if it is in the default image. The module files only define functions apart
-# from 'module', so they are sourced with a 'module' that records the options.
+# Print "name<TAB>desc<TAB>1|0" for every module that can be chosen for an image of
+# the distro, 1 if it is in the default image: list_modules <distro>. The module files
+# only define functions apart from 'module', so they are sourced with a 'module' that
+# records the options.
 # shellcheck disable=SC2317,SC2329 # module is called by the sourced files
 function list_modules {
+    local distro="$1"
     (
         function module {
             local name="$1" desc="" distros="" flags=" "
@@ -37,9 +39,11 @@ function list_modules {
                 *) flags+="${1#--} " && shift ;;
                 esac
             done
-            # The image is Debian, base is always installed
-            if [[ -n "$distros" && " $distros " != *" debian "* ]] ||
-                [[ "$flags" == *" internal "* || "$flags" == *" required "* ]]; then
+            # base is always installed. desktop needs Unix/Environment, which is not
+            # part of the build context.
+            if [[ -n "$distros" && " $distros " != *" $distro "* ]] ||
+                [[ "$flags" == *" internal "* || "$flags" == *" required "* ]] ||
+                [ "$name" == desktop ]; then
                 return 0
             fi
             local on=1
@@ -68,8 +72,8 @@ function confirm {
 }
 
 function main {
-    local version user uid gid tag shown flags list name desc on i
-    local names=() selected=() versions=(stable 13 12 testing)
+    local distro version user uid gid tag shown flags list name desc on i
+    local names=() selected=() distros=(debian arch) versions=(stable 13 12 testing)
 
     command -v docker >/dev/null 2>&1 || die "docker is not installed."
     if [ ! -t 0 ] || [ ! -t 1 ]; then
@@ -77,11 +81,19 @@ function main {
     fi
     trap menu_restore EXIT
 
-    LABELS=("stable  " "13      " "12      " "testing ")
-    HINTS=("current stable release" "trixie" "bookworm" "next release")
-    _menu single "Debian version" "(up/down, enter)"
-    version="${versions[CURSOR]}"
-    _answered "Debian version" "$version"
+    LABELS=("debian  " "arch    ")
+    HINTS=("debian:<version>-slim" "archlinux:latest, rolling release")
+    _menu single "Distribution" "(up/down, enter)"
+    distro="${distros[CURSOR]}"
+    _answered "Distribution" "$distro"
+
+    if [ "$distro" == debian ]; then
+        LABELS=("stable  " "13      " "12      " "testing ")
+        HINTS=("current stable release" "trixie" "bookworm" "next release")
+        _menu single "Debian version" "(up/down, enter)"
+        version="${versions[CURSOR]}"
+        _answered "Debian version" "$version"
+    fi
 
     ask_text "User name:" dev
     user="$REPLY"
@@ -106,7 +118,7 @@ function main {
         LABELS+=("$(printf '%-11s' "$name")")
         HINTS+=("$desc")
         CHECKED+=("$on")
-    done < <(list_modules)
+    done < <(list_modules "$distro")
     _menu multi "Modules" "(space toggles, a all, enter; base and dependencies are added)"
     for ((i = 0; i < ${#names[@]}; i++)); do
         if [ "${CHECKED[i]}" == 1 ]; then
@@ -125,9 +137,11 @@ function main {
         flags="--only=$list --include=$list"
     fi
 
-    local cmd=(docker build
-        --build-arg "DEBIAN_VERSION=$version"
-        --build-arg "DEV_USER=$user"
+    local cmd=(docker build --build-arg "DISTRO=$distro")
+    if [ "$distro" == debian ]; then
+        cmd+=(--build-arg "DEBIAN_VERSION=$version")
+    fi
+    cmd+=(--build-arg "DEV_USER=$user"
         --build-arg "DEV_UID=$uid"
         --build-arg "DEV_GID=$gid"
         --build-arg "SETUP_FLAGS=$flags"

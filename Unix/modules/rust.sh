@@ -1,7 +1,8 @@
 #!/bin/bash
 # rustup with the stable toolchain, the rust environment and cross.
 
-module rustup --internal --desc "rustup and the stable toolchain"
+# gcc is the linker for 'cargo install'
+module rustup --internal --desc "rustup and the stable toolchain" --packages "gcc" --packages-debian "libc6-dev"
 module rust --desc "rust environment" --deps "rustup" --after "neovim"
 module rust-cross --no-minimal --desc "cross and libclang" --deps "rust" --packages "libclang"
 
@@ -28,6 +29,7 @@ function rustup_install {
     add_to_path "${CARGO_HOME:-$HOME/.cargo}/bin"
     run rustup toolchain install stable --profile "$profile"
     run rustup default stable
+    run cargo install --locked cargo-llvm-cov cargo-deny
 }
 
 function rust_install {

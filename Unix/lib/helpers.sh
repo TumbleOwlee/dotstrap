@@ -46,6 +46,7 @@ function pkg_name {
         fi
         ;;
     delta) arch=git-delta ;;
+    gh) arch=github-cli ;;
     pkg-config) arch=pkgconf ;;
     libclang) arch=clang deb=libclang-dev ;;
     esac

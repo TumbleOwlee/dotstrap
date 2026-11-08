@@ -9,6 +9,10 @@ function base_prepare {
     if ! command -v zoxide >/dev/null 2>&1; then
         choose_upstream zoxide zoxide
     fi
+    # Debian testing has no gh package at times
+    if ! command -v gh >/dev/null 2>&1; then
+        choose_upstream gh gh
+    fi
 }
 
 # Remove the blocks appended by the legacy setup scripts
@@ -45,12 +49,37 @@ function _zoxide_upstream {
     install -m 755 "$dir/zoxide" "$HOME/.local/bin/zoxide"
 }
 
+# Install gh from the GitHub release
+function _gh_upstream {
+    local tag arch dir="$TMPDIR/gh"
+    case "$(uname -m)" in
+    x86_64 | amd64) arch=amd64 ;;
+    aarch64 | arm64) arch=arm64 ;;
+    *)
+        echo "No upstream gh release for $(uname -m)."
+        return 1
+        ;;
+    esac
+    tag="$(github_latest_tag cli/cli)"
+    download "https://github.com/cli/cli/releases/download/$tag/gh_${tag#v}_linux_$arch.tar.gz" "$dir/gh.tar.gz"
+    run tar -xzf "$dir/gh.tar.gz" -C "$dir" --strip-components=1
+    mkdir -p "$HOME/.local/bin"
+    install -m 755 "$dir/bin/gh" "$HOME/.local/bin/gh"
+}
+
 function base_install {
     if ! command -v zoxide >/dev/null 2>&1; then
         if use_upstream zoxide; then
             _zoxide_upstream
         else
             pkg_install zoxide
+        fi
+    fi
+    if ! command -v gh >/dev/null 2>&1; then
+        if use_upstream gh; then
+            _gh_upstream
+        else
+            pkg_install gh
         fi
     fi
 

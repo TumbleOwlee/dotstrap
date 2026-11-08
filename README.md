@@ -47,7 +47,7 @@ If you are behind a proxy, set `http_proxy` and `https_proxy`. Offline installat
 4. If a module fails, a terminal offers retry, log, skip and abort. Without a terminal it is tried once more, then an optional module is recorded and the run continues, a failed `base` ends it. Modules depending on a failed module are left out. The run ends with a summary and exits non-zero if anything is missing.
 5. Everything tools build or cache during the run goes to a work directory in `/var/tmp`, removed at the end also on failure and interrupt. This covers temporary files, `XDG_CACHE_HOME` and the cargo registry. Caches you already had stay untouched.
 
-**Upstream or package:** zoxide, rustup, delta, mise and (Debian/Ubuntu) neovim default to the upstream release. In a terminal you are asked if the package manager offers them too; `--noconfirm` uses upstream.
+**Upstream or package:** zoxide, gh, rustup, delta, mise and (Debian/Ubuntu) neovim default to the upstream release. In a terminal you are asked if the package manager offers them too; `--noconfirm` uses upstream.
 
 **Neovim plugins:** a plugin that keeps failing to install or is damaged (no commit or missing tracked files), e.g. because a network problem or standby interrupted its clone, is moved to `~/.local/share/nvim/lazy-failed.<timestamp>` and cloned again. The summary lists it. Delete that directory once you know it holds nothing you need.
 
@@ -58,7 +58,7 @@ If you are behind a proxy, set `http_proxy` and `https_proxy`. Offline installat
 | Module | Installs |
 | --- | --- |
 | `upgrade` | System upgrade |
-| `base` | Required. Git, Python (+ `python3-venv` on Debian), pipx, Unzip, Wget, Less, Curl, GPG, FZF, CA certificates, zoxide |
+| `base` | Required. Git, Python (+ `python3-venv` on Debian), pipx, Unzip, Wget, Less, Curl, GPG, FZF, CA certificates, zoxide, GitHub CLI |
 | `fish` | Fish shell as login shell, prompt/greeting/`colored_cat` functions |
 | `tmux` | tmux and its configuration |
 | `neovim` | Neovim, ninja, [neovim-config](https://github.com/TumbleOwlee/neovim-config) (plugins and the LSPs `lua-language-server`, `python-lsp-server` via Mason), `tree-sitter-cli` (needs rustup and the stable toolchain) |
@@ -120,16 +120,17 @@ Before an existing file is replaced (`~/.tmux.conf`, `alacritty.toml`, `alacritt
 
 ## Development image
 
-The `Dockerfile` builds a minimal development image with a non-root user (`dev`, with passwordless `sudo`) on `debian:<version>-slim`:
+The `Dockerfile` builds a minimal development image with a non-root user (`dev`, with passwordless `sudo`) on `debian:<version>-slim` or, with `DISTRO=arch`, on `archlinux:latest` (amd64 only):
 
 ```bash
 docker build --build-arg DEBIAN_VERSION=13 -t dev-env .   # default: stable
+docker build --build-arg DISTRO=arch -t dev-env .         # Arch instead of Debian
 docker run --rm -it -v "$PWD":/work -w /work dev-env
 ```
 
 Further build arguments are `DEV_USER`, `DEV_UID`, `DEV_GID` (default 1000) and `SETUP_FLAGS`, e.g. `--build-arg SETUP_FLAGS=--include=docker,mise`. Set the ids to the ones of your host user (`id -u`, `id -g`) to have access to the files you mount. `~/.local/bin` and `~/.cargo/bin` of the user are in the `PATH` of the image, so the tools are also found by `docker run <image> <cmd>`, which reads no shell startup files.
 
-`./build.sh` asks for these settings in the terminal and builds the image: the Debian version and the modules are chosen from a list (arrow keys or `j`/`k` move, space toggles, `a` toggles all, enter confirms, `q` aborts), the user name, ids (default: yours) and tag are edited in place. The selected modules are passed as `--only=... --include=...`, so their dependencies are added and modules left out by `--minimal` can be selected. Before building, the script shows the `docker build` command and asks for confirmation.
+`./build.sh` asks for these settings in the terminal and builds the image: the distribution, the Debian version and the modules are chosen from a list (arrow keys or `j`/`k` move, space toggles, `a` toggles all, enter confirms, `q` aborts), the user name, ids (default: yours) and tag are edited in place. The selected modules are passed as `--only=... --include=...`, so their dependencies are added and modules left out by `--minimal` can be selected. Before building, the script shows the `docker build` command and asks for confirmation.
 
 The image uses `setup.sh --minimal`, which also works outside of Docker:
 
