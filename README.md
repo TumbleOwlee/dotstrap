@@ -104,8 +104,8 @@ This project used to be called `env-setup`. A run on a machine set up back then 
 | File | Content |
 | --- | --- |
 | `~/.config/dotstrap/paths` | The directories added to PATH, one per line. A module adds the directory it installs into, e.g. `~/.local/bin` for `scripts` and `claude` or `~/.cargo/bin` for `rust`. Lines are only added, delete one you don't want. |
-| `~/.config/dotstrap/bashrc.sh` | Adds the directories of `paths` to PATH and sets up zoxide in interactive bash. Sourced from one line the setup appends to `~/.bashrc`, `~/.profile` and an existing `~/.bash_profile`, so login shells get PATH too. |
-| `~/.config/fish/conf.d/dotstrap.fish` | The same for fish, plus the `cat` alias and `vim`/`vi`/`v` abbreviations for nvim. |
+| `~/.config/dotstrap/bashrc.sh` | Adds the directories of `paths` to PATH and sets up zoxide and mise in interactive bash. Sourced from one line the setup appends to `~/.bashrc`, `~/.profile` and an existing `~/.bash_profile`, so login shells get PATH too. |
+| `~/.config/fish/conf.d/dotstrap.fish` | The same for fish (mise only in interactive shells), plus the `cat` alias and `vim`/`vi`/`v` abbreviations for nvim. |
 | `~/.config/fish/functions/` | `fish_greeting`, `fish_prompt`, `colored_cat`. |
 | `~/.config/tmux/dotstrap.local.conf` | Sets fish as tmux `default-shell`. Sourced by `~/.tmux.conf`. |
 | `~/.tmux.conf` | Repository configuration. |

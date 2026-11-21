@@ -29,6 +29,9 @@ end
 if command -q zoxide
     zoxide init --cmd cd fish | source
 end
+if status is-interactive; and command -q mise
+    mise activate fish | source
+end
 alias ccat='command cat'
 alias cat=colored_cat
 if command -q nvim

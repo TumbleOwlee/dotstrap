@@ -112,6 +112,9 @@ if [ -n "${BASH_VERSION:-}" ]; then
         if command -v zoxide >/dev/null 2>&1; then
             eval "$(zoxide init --cmd cd bash)"
         fi
+        if command -v mise >/dev/null 2>&1; then
+            eval "$(mise activate bash)"
+        fi
         ;;
     esac
 fi
