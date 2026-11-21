@@ -26,7 +26,7 @@ function read_key {
 
 # Replace the question line by the question with its answer
 function _answered {
-    printf '%s?%s %s %s%s%s\n' "$GREEN" "$NONE" "$1" "$CYAN" "$2" "$NONE" >/dev/tty
+    printf '[%s?%s] %s %s%s%s\n' "$GREEN" "$NONE" "$1" "$CYAN" "$2" "$NONE" >/dev/tty
 }
 
 # Print the terminal size as "rows cols", 24x80 if unknown
