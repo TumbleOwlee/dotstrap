@@ -1,229 +1,410 @@
-#!/usr/bin/env python3
+#!/usr/bin/env bash
 
-import sys
-import os
-import importlib
-import subprocess
+# Application: Finance
+# Description: Track recurring income and costs and show what they add up to per month
+# Usage: finance [list | add | delete] [options]   (see finance -h)
+# Requires: awk, mktemp (bash 3.2 compatible)
 
-from pathlib import Path
-from argparse import ArgumentParser
+set -uo pipefail
 
+usage() {
+    cat <<'EOF'
+usage: finance [-h] [-c FILE] [COMMAND] [ARGS]
 
-def import_library(module):
-    try:
-        return importlib.import_module(module)
-    except ImportError:
-        print(f"Failed to import {module}. Please install: python-{module} / python3-{module}")
-        sys.exit(1)
+Track recurring income and costs and show what they add up to per month.
 
+commands:
+  list                          Show all entries and the monthly balance (default).
+  add DESCRIPTION FREQUENCY AMOUNT
+                                Add an entry. AMOUNT is positive for income and
+                                negative for costs, with at most two decimals,
+                                e.g. 3000 or -12.99 (-12,99 works too).
+  delete ID [ID ...]            Delete entries by the IDs shown in "list".
+                                IDs never change, so they stay valid after deletes.
 
-Terminal = import_library('blessings').Terminal
-tabulate = import_library('tabulate')
+frequencies:
+  weekly (3)       52 times a year
+  biweekly (2)     every two weeks, 26 times a year
+  monthly (1)      12 times a year
+  quarterly (6)    4 times a year
+  halfyearly (5)   2 times a year
+  yearly (4)       once a year
+  The numbers are accepted for compatibility with older versions.
 
-# Used for terminal coloring
-term = Terminal()
+options:
+  -h, --help        Show this help and exit.
+  -c, --config FILE Use FILE instead of $FINANCE_FILE or ~/.finance.
 
+examples:
+  finance add Salary monthly 3000
+  finance add "Phone, Internet" monthly -39.99
+  finance add Insurance yearly -480
+  finance delete 2 5
 
-class Frequency:
-    MONTHLY = 1
-    BIWEEKLY = 2
-    WEEKLY = 3
-    YEARLY = 4
-    HALFYEARLY = 5
-    QUARTERLY = 6
+file format:
+  # finance v2
+  # id<TAB>frequency<TAB>amount<TAB>description
+  1<TAB>monthly<TAB>3000.00<TAB>Salary
+  2<TAB>monthly<TAB>-39.99<TAB>Phone, Internet
 
-    frequency: int
+  The first line marks the format. Each entry has a unique ID, a frequency name,
+  an amount with two decimals and a description, which comes last and may hold
+  any character except a line break. Blank lines and # comments are kept.
+  Files in the old DESCRIPTION,FREQUENCY,AMOUNT format can still be listed and
+  are converted on the next add or delete; the old file is kept as FILE.v1.bak.
 
-    def isValue(value: int | str, intVal: int, strVal: str):
-        return (isinstance(value, int) and value == intVal) or (isinstance(value, str) and value == str(intVal)) or (isinstance(value, str) and value.upper() == strVal.upper())
+Exit status is 0 on success, 1 on errors and 2 on invalid usage.
+Colors are disabled when output is not a terminal or NO_COLOR is set.
+EOF
+}
 
-    def __init__(self, value: int | str):
-        if Frequency.isValue(value, Frequency.MONTHLY, "MONTHLY"):
-            self.frequency = Frequency.MONTHLY
-        elif Frequency.isValue(value, Frequency.QUARTERLY, "QUARTERLY"):
-            self.frequency = Frequency.QUARTERLY
-        elif Frequency.isValue(value, Frequency.BIWEEKLY, "BIWEEKLY"):
-            self.frequency = Frequency.BIWEEKLY
-        elif Frequency.isValue(value, Frequency.WEEKLY, "WEEKLY"):
-            self.frequency = Frequency.WEEKLY
-        elif Frequency.isValue(value, Frequency.YEARLY, "YEARLY"):
-            self.frequency = Frequency.YEARLY
-        elif Frequency.isValue(value, Frequency.HALFYEARLY, "HALFYEARLY"):
-            self.frequency = Frequency.HALFYEARLY
-        else:
-            print(
-                f"{term.red}[E]{term.normal} Invalid frequency found ({value})")
-            sys.exit(1)
+# --- output helpers ---------------------------------------------------------
 
-    def toMonthly(self, money: float):
-        if self.frequency == Frequency.MONTHLY:
-            return money
-        elif self.frequency == Frequency.QUARTERLY:
-            return money / 3
-        elif self.frequency == Frequency.BIWEEKLY:
-            return money * 2
-        elif self.frequency == Frequency.WEEKLY:
-            return money * 4
-        elif self.frequency == Frequency.YEARLY:
-            return money / 12.0
-        elif self.frequency == Frequency.HALFYEARLY:
-            return money / 6.0
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    color=1 C_RESET=$'\033[0m' C_GREEN=$'\033[32m' C_AQUA=$'\033[36m'
+else
+    color=0 C_RESET="" C_GREEN="" C_AQUA=""
+fi
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+    E_PREFIX=$'[\033[31mE\033[0m]'
+else
+    E_PREFIX="[E]"
+fi
 
-    def __str__(self):
-        if Frequency.isValue(self.frequency, Frequency.MONTHLY, "MONTHLY"):
-            return "monthly"
-        elif Frequency.isValue(self.frequency, Frequency.QUARTERLY, "QUARTERLY"):
-            return "quarterly"
-        elif Frequency.isValue(self.frequency, Frequency.BIWEEKLY, "BIWEEKLY"):
-            return "biweekly"
-        elif Frequency.isValue(self.frequency, Frequency.WEEKLY, "WEEKLY"):
-            return "weekly"
-        elif Frequency.isValue(self.frequency, Frequency.YEARLY, "YEARLY"):
-            return "yearly"
-        elif Frequency.isValue(self.frequency, Frequency.HALFYEARLY, "HALFYEARLY"):
-            return "halfyearly"
+success() { printf '[%s!%s] %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+info() { printf '[%s+%s] %s\n' "$C_AQUA" "$C_RESET" "$*"; }
+error() { printf '%s %s\n' "$E_PREFIX" "$*" >&2; }
 
+die() {
+    error "$1"
+    exit 1
+}
 
-class Entry:
-    description: str
-    frequency: Frequency
-    money: float
+usage_error() {
+    error "$1"
+    printf "    Run 'finance -h' for usage.\n" >&2
+    exit 2
+}
 
-    def __init__(self, description: str, frequency: Frequency, money: float):
-        self.description = description
-        self.frequency = frequency
-        self.money = money
+# --- arguments --------------------------------------------------------------
 
-    def from_line(line: str):
-        line = line.strip()
-        line = line.split(',')
-        if len(line) != 3:
-            print(f"{term.red}[E]{term.normal} Invalid line found ({line})")
-            sys.exit(1)
-        return Entry(line[0], Frequency(line[1]), float(line[2]))
+config=${FINANCE_FILE:-$HOME/.finance}
+args=()
 
+while [ $# -gt 0 ]; do
+    case $1 in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -c | --config)
+        [ $# -ge 2 ] || usage_error "Option $1 needs a value."
+        config=$2
+        shift
+        ;;
+    --config=*) config=${1#*=} ;;
+    --)
+        shift
+        args+=("$@")
+        break
+        ;;
+    -[0-9]* | -.[0-9]*) args+=("$1") ;; # negative amounts
+    -?*) usage_error "Unknown option '$1'." ;;
+    *) args+=("$1") ;;
+    esac
+    shift
+done
 
-def load(path: Path):
-    entries = []
-    if not os.path.exists(path):
-        return entries
-    f = open(path, 'r', encoding='UTF-8')
-    for line in f.readlines():
-        entries.append(Entry.from_line(line))
-    return entries
+command=list
+if [ ${#args[@]} -gt 0 ]; then
+    command=${args[0]}
+    args=("${args[@]:1}")
+fi
+nargs=${#args[@]}
 
+# Show $config with ~ for readability.
+config_name() {
+    case $config in
+    "$HOME"/*) printf '~/%s' "${config#"$HOME"/}" ;;
+    *) printf '%s' "$config" ;;
+    esac
+}
 
-def save(path: Path, entries: [Entry]):
-    f = open(path, 'w')
-    for entry in entries:
-        f.write(f"{entry.description},{entry.frequency},{entry.money}\n")
+export FIN_E=$E_PREFIX FIN_FILE_NAME
+FIN_FILE_NAME=$(config_name)
 
+# --- shared awk code --------------------------------------------------------
 
-def add(config: Path, description: str, frequency: Frequency, money: float):
-    entries = load(config)
-    entries.append(Entry(description, frequency, money))
-    save(config, entries)
+# Reads the file (both formats) into E_id, E_freq, E_amount, E_desc, E_monthly
+# (entries 1..n), keeps every line in L and sets fmt: 0 empty, 1 old, 2 current.
+# save(out) writes the current format, leaving out entries in DROP and
+# appending ADD_LINE. awk runs with LC_ALL=C, so width() counts UTF-8 characters.
+lib='
+BEGIN {
+    FACTOR["weekly"] = 52 / 12; FACTOR["biweekly"] = 26 / 12; FACTOR["monthly"] = 1
+    FACTOR["quarterly"] = 1 / 3; FACTOR["halfyearly"] = 1 / 6; FACTOR["yearly"] = 1 / 12
+    ALIAS["1"] = "monthly"; ALIAS["2"] = "biweekly"; ALIAS["3"] = "weekly"
+    ALIAS["4"] = "yearly"; ALIAS["5"] = "halfyearly"; ALIAS["6"] = "quarterly"
+    HEADER = "# finance v2"
+    COLUMNS = "# id\tfrequency\tamount\tdescription"
+    FILE = ENVIRON["FIN_FILE_NAME"]
+    FREQS = "weekly, biweekly, monthly, quarterly, halfyearly or yearly"
+}
+function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+function fail(msg) { print ENVIRON["FIN_E"] " " msg > "/dev/stderr"; failed = 1; exit 1 }
+function money(x,   s) { s = sprintf("%.2f", x); return s == "-0.00" ? "0.00" : s }
+function width(s,   t) { t = s; return length(s) - gsub(/[\200-\277]/, "", t) }
+function freq_name(s) { s = tolower(trim(s)); if (s in ALIAS) s = ALIAS[s]; return (s in FACTOR) ? s : "" }
 
+# Old format: DESCRIPTION,FREQUENCY,AMOUNT, read from the end so the description may hold commas.
+function parse1(line,   n, f) {
+    n = split(line, f, ",")
+    if (n < 3) { P_err = "expected DESCRIPTION,FREQUENCY,AMOUNT"; return 0 }
+    P_desc = trim(substr(line, 1, length(line) - length(f[n]) - length(f[n - 1]) - 2))
+    if (P_desc == "") { P_err = "empty description"; return 0 }
+    P_freq = freq_name(f[n - 1])
+    if (P_freq == "") { P_err = "unknown frequency \"" trim(f[n - 1]) "\""; return 0 }
+    P_amount = trim(f[n]); sub(/^\+/, "", P_amount)
+    if (P_amount !~ /^-?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$/) {
+        P_err = "invalid amount \"" trim(f[n]) "\""; return 0
+    }
+    P_amount = money(P_amount + 0)
+    return 1
+}
 
-def list(config: Path):
-    entries = load(config)
+# Current format: ID<TAB>FREQUENCY<TAB>AMOUNT<TAB>DESCRIPTION; the description is the rest of the line.
+function next_field(   i, f) {
+    i = index(REST, "\t")
+    if (i == 0) { MISSING = 1; return "" }
+    f = substr(REST, 1, i - 1); REST = substr(REST, i + 1)
+    return f
+}
+function parse2(line) {
+    REST = line; MISSING = 0
+    P_id = next_field(); P_freq = next_field(); P_amount = next_field(); P_desc = REST
+    if (MISSING) { P_err = "expected ID<TAB>FREQUENCY<TAB>AMOUNT<TAB>DESCRIPTION"; return 0 }
+    if (P_id !~ /^[1-9][0-9]*$/) { P_err = "invalid ID \"" P_id "\""; return 0 }
+    if (!(P_freq in FACTOR)) { P_err = "unknown frequency \"" P_freq "\""; return 0 }
+    if (P_amount !~ /^-?[0-9]+\.[0-9][0-9]$/) { P_err = "invalid amount \"" P_amount "\" (expected e.g. -12.99)"; return 0 }
+    if (trim(P_desc) == "") { P_err = "empty description"; return 0 }
+    return 1
+}
 
-    data = [["Description", "Frequency", "Income",
-             "Cost", "Per Month", "ID"]]
-    width = [
-        max(30, len(data[0][0])),
-        max(0, len(data[0][1])),
-        max(10, len(data[0][2])),
-        max(10, len(data[0][3])),
-        max(10, len(data[0][4])),
-        max(6, len(data[0][5]))
-    ]
+{
+    sub(/\r$/, "")
+    L[NR] = $0
+    if ($0 ~ /^[ \t]*$/) next
+    if (!fmt) {
+        fmt = ($0 == HEADER) ? 2 : 1
+        if (fmt == 2) next
+    }
+    if ($0 ~ /^[ \t]*#/) next
+    if (!(fmt == 2 ? parse2($0) : parse1($0))) fail(FILE ":" NR ": " P_err ": " $0)
+    n++
+    E_id[n] = fmt == 2 ? P_id + 0 : n
+    if (E_id[n] in BYID) fail(FILE ":" NR ": duplicate ID " E_id[n])
+    BYID[E_id[n]] = n
+    E_freq[n] = P_freq; E_amount[n] = P_amount; E_desc[n] = P_desc
+    E_monthly[n] = P_amount * FACTOR[P_freq]
+    ENTRY_AT[NR] = n
+    if (E_id[n] > maxid) maxid = E_id[n]
+}
 
-    total = 0
-    id = 0
-    for entry in entries:
-        money = round(entry.money, 2)
-        income = ""
-        cost = ""
-        if money < 0:
-            cost = money
-        else:
-            income = money
+function save(out,   i) {
+    if (fmt != 2) { print HEADER > out; print COLUMNS > out }
+    for (i = 1; i <= NR; i++) {
+        if (!(i in ENTRY_AT)) print L[i] > out
+        else if (!(ENTRY_AT[i] in DROP))
+            print E_id[ENTRY_AT[i]] "\t" E_freq[ENTRY_AT[i]] "\t" E_amount[ENTRY_AT[i]] "\t" E_desc[ENTRY_AT[i]] > out
+    }
+    if (ADD_LINE != "") print ADD_LINE > out
+    close(out)
+}
+'
 
-        perMonth = round(entry.frequency.toMonthly(entry.money), 2)
+run_awk() { LC_ALL=C awk "$@"; }
 
-        data.append([entry.description, str(entry.frequency), income, cost,
-                    perMonth, id])
+# Run an awk program that changes the file: it gets the original as input and
+# writes the new content to FIN_OUT, a temporary file that then replaces the
+# original. The program prints "migrated" or "ok" first, then its report lines.
+# Prints that output; returns 1 if the program failed.
+update_file() {
+    local program=$1 tmp out
+    [ ! -e "$config" ] || [ -w "$config" ] || die "Cannot write $(config_name)."
+    tmp=$(mktemp "$config.XXXXXX") || die "Cannot create a temporary file next to $(config_name)."
+    # Start from a copy so the replacement keeps the original permissions.
+    if [ -e "$config" ] && ! cp -p "$config" "$tmp"; then
+        rm -f "$tmp"
+        die "Cannot copy $(config_name)."
+    fi
+    if ! out=$(FIN_OUT=$tmp run_awk "$lib$program" "${config_input[@]}"); then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ "${out%%$'\n'*}" = migrated ]; then
+        cp -p "$config" "$config.v1.bak" || {
+            rm -f "$tmp"
+            die "Cannot back up $(config_name)."
+        }
+    fi
+    mv "$tmp" "$config" || {
+        rm -f "$tmp"
+        die "Cannot replace $(config_name)."
+    }
+    printf '%s\n' "$out"
+}
 
-        total = total + perMonth
-        width[0] = max(width[0], len(entry.description))
-        width[1] = max(width[1], len(str(entry.frequency)))
-        width[2] = max(width[2], len(str(income)))
-        width[3] = max(width[3], len(str(cost)))
-        width[4] = max(width[4], len(str(perMonth)))
-        width[5] = max(width[5], len(str(id)))
-        id = id + 1
+# Split update_file output: report the conversion, leave the rest in $report.
+handle_update() {
+    local first=${1%%$'\n'*}
+    report=""
+    case $1 in *$'\n'*) report=${1#*$'\n'} ;; esac
+    [ "$first" = migrated ] &&
+        info "Converted $(config_name) to the new file format; the old file is kept as $(config_name).v1.bak"
+    return 0
+}
 
-    print("")
-    print("   " + term.bold + term.cyan + data[0][5].rjust(width[5]) + term.normal + " │ " + term.bold + term.cyan + data[0][0].ljust(width[0]) + term.normal + " │ " + term.cyan + term.bold + data[0][1].ljust(width[1]) + term.normal +
-          " │ " + term.bold + term.cyan + data[0][2].rjust(width[2]) + term.normal + " │ " + term.cyan + term.bold + data[0][3].rjust(width[3]) + term.normal + " │ " + term.bold + term.cyan + data[0][4].rjust(width[4]) + term.normal)
-    print("  " + "─".ljust(width[5] + 2, '─') + "┼" + "─".ljust(width[0] + 2, '─') + "┼" + "─".ljust(width[1] + 2, '─') + "┼"
-          + "─".ljust(width[2] + 2, '─') + "┼" + "─".ljust(width[3] + 2, '─') + "┼" + "─".ljust(width[4] + 10, '─'))
-    index = 0
-    for d in data[1:]:
-        color = term.blue if index % 2 == 1 else term.yellow
-        if str(d[3]) != "":
-            print("   " + color + str(d[5]).rjust(width[5]) + term.normal + " │ " + color + d[0].ljust(width[0]) + term.normal + " │ " + color + d[1].ljust(width[1]) + term.normal + " │ " + color + d[2].ljust(width[2]) + term.normal +
-                  " │ " + term.red + f"{d[3]:.02f}".rjust(width[3], ' ') + term.normal + " │ " + term.red + f"{d[4]:.02f}".rjust(width[4]) + term.normal)
-        else:
-            print("   " + color + str(d[5]).rjust(width[5]) + term.normal + " │ " + color + d[0].ljust(width[0]) + term.normal + " │ " + color + d[1].ljust(width[1]) + term.normal +
-                  " │ " + term.green + f"{d[2]:.02f}".rjust(width[2], ' ') + term.normal + " │ " + d[3].ljust(width[3]) + " │ " + term.green + f"{d[4]:.02f}".rjust(width[4]) + term.normal)
-        index = index + 1
-    print("  " + "─".ljust(width[5] + 2, '─') + "┴" + "─".ljust(width[0] + 2, '─') + "┴" + "─".ljust(width[1] + 2, '─') + "┴"
-          + "─".ljust(width[2] + 2, '─') + "┴" + "─".ljust(width[3] + 2, '─') + "┼" + "─".ljust(width[4] + 10, '─'))
+# Read from the file if it exists, otherwise from an empty input.
+if [ -e "$config" ]; then
+    [ -r "$config" ] || die "Cannot read $(config_name)."
+    config_input=("$config")
+else
+    config_input=(/dev/null)
+fi
 
-    if total < 0:
-        print("   " + term.bold + term.cyan + "Total".rjust(width[0] + width[1] +
-                                                            width[2] + width[3] + width[5] + 12) + term.normal + " │ " + term.red + term.bold + f"{round(total, 2):.02f}".rjust(width[4]) + term.normal + term.bold + term.cyan + " monthly" + term.normal)
-    else:
-        print("   " + term.bold + term.cyan + "Total".rjust(width[0] + width[1] +
-                                                            width[2] + width[3] + width[5] + 12) + term.normal + " │ " + term.green + term.bold + f"{round(total, 2):.02f}".rjust(width[4]) + term.normal + term.bold + term.cyan + " monthly" + term.normal)
-    print("")
+# --- commands ---------------------------------------------------------------
 
+do_list() {
+    [ "$nargs" = 0 ] || usage_error "Command 'list' takes no arguments."
 
-def delete(config: Path, id: int):
-    entries = load(config)
-    entries.pop(id)
-    save(config, entries)
+    FIN_COLOR=$color run_awk "$lib"'
+    function rep(s, n,   r) { r = ""; while (n-- > 0) r = r s; return r }
+    function paint(s, code) { return color && code != "" ? "\033[" code "m" s "\033[0m" : s }
+    function lpad(s, n) { return rep(" ", n - width(s)) s }
+    function rpad(s, n) { return s rep(" ", n - width(s)) }
+    # Horizontal rule; j is the joint below the cost column (┼ or ┴ for the others).
+    function rule(j, last) {
+        return "  " rep("─", w[1] + 2) j rep("─", w[2] + 2) j rep("─", w[3] + 2) j \
+            rep("─", w[4] + 2) j rep("─", w[5] + 2) last rep("─", w[6] + 10)
+    }
+    END {
+        if (failed) exit 1
+        if (n == 0) {
+            print "[+] No entries in " FILE " yet. Add one with: finance add Salary monthly 3000"
+            exit
+        }
+        color = ENVIRON["FIN_COLOR"] == 1
+        split("ID|Description|Frequency|Income|Cost|Per Month", hdr, "|")
+        split("6 30 0 10 10 10", w, " ")
+        for (i = 1; i <= 6; i++) if (width(hdr[i]) > w[i]) w[i] = width(hdr[i])
+        for (k = 1; k <= n; k++) {
+            d = E_desc[k]; gsub(/\t/, " ", d)
+            c[k, 1] = E_id[k]; c[k, 2] = d; c[k, 3] = E_freq[k]
+            c[k, 4] = E_amount[k] >= 0 ? E_amount[k] : ""
+            c[k, 5] = E_amount[k] < 0 ? E_amount[k] : ""
+            c[k, 6] = money(E_monthly[k])
+            total += E_monthly[k]
+            for (i = 1; i <= 6; i++) if (width(c[k, i]) > w[i]) w[i] = width(c[k, i])
+        }
+        t = money(total)
+        if (width(t) > w[6]) w[6] = width(t)
 
+        h = "1;36"
+        print ""
+        print "   " paint(lpad(hdr[1], w[1]), h) " │ " paint(rpad(hdr[2], w[2]), h) " │ " \
+            paint(rpad(hdr[3], w[3]), h) " │ " paint(lpad(hdr[4], w[4]), h) " │ " \
+            paint(lpad(hdr[5], w[5]), h) " │ " paint(lpad(hdr[6], w[6]), h)
+        print rule("┼", "┼")
+        for (k = 1; k <= n; k++) {
+            row = k % 2 ? "33" : "34"
+            print "   " paint(lpad(c[k, 1], w[1]), row) " │ " paint(rpad(c[k, 2], w[2]), row) " │ " \
+                paint(rpad(c[k, 3], w[3]), row) " │ " paint(lpad(c[k, 4], w[4]), "32") " │ " \
+                paint(lpad(c[k, 5], w[5]), "31") " │ " paint(lpad(c[k, 6], w[6]), E_monthly[k] < 0 ? "31" : "32")
+        }
+        print rule("┴", "┼")
+        print "   " paint(lpad("Total", w[1] + w[2] + w[3] + w[4] + w[5] + 12), h) " │ " \
+            paint(lpad(t, w[6]), total < 0 ? "1;31" : "1;32") paint(" monthly", h)
+        print ""
+        if (fmt == 1)
+            print paint("Note: " FILE " uses the old file format; it is converted on the next add or delete.", "90")
+    }' "${config_input[@]}"
+}
 
-if __name__ == "__main__":
-    parser = ArgumentParser(description="Finance listing tool.")
-    parser.add_argument(
-        "--config", "-c", help="Custom path to config file (default: ~/.finance)", default="~/.finance")
-    subparsers = parser.add_subparsers(title="subcommands", dest="command")
-    add_parser = subparsers.add_parser(name="add")
-    add_parser.add_argument(
-        "DESCRIPTION", help="Description of service to pay for.")
-    add_parser.add_argument(
-        "FREQUENCY", help="Frequency of the payment (monthly=1, biweekly=2, weekly=3, yearly=4, halfyearly=5, quarterly=6).")
-    add_parser.add_argument(
-        "COST", help="Payment cost of the item.")
-    list_parser = subparsers.add_parser(name="list")
-    delete_parser = subparsers.add_parser(name="delete")
-    delete_parser.add_argument(
-        "ID", help="Entry ID to delete.", type=int)
-    args = parser.parse_args()
+do_add() {
+    [ "$nargs" = 3 ] || usage_error "Command 'add' needs DESCRIPTION FREQUENCY AMOUNT."
+    local desc=${args[0]} freq=${args[1]} amount=${args[2]} out id norm_freq norm_amount monthly
 
-    config = Path(os.path.expanduser(args.config))
+    case $desc in
+    *$'\n'* | *$'\r'*) die "The description must be a single line." ;;
+    esac
+    desc=${desc//$'\t'/ }
+    # Strict amount: optional sign, digits, at most two decimals (dot or comma).
+    if ! printf '%s' "$amount" | grep -Eq '^[+-]?[0-9]+([.,][0-9]{1,2})?$'; then
+        die "Invalid amount '$amount'. Use e.g. 3000 for income or -12.99 for a cost (at most two decimals)."
+    fi
+    amount=${amount/,/.}
 
-    if args.command == "add":
-        add(config, args.DESCRIPTION, Frequency(
-            args.FREQUENCY), float(args.COST))
-    elif args.command == "list":
-        list(config)
-    elif args.command == "delete":
-        delete(config, args.ID)
-    else:
-        print(f"{term.red}[E]{term.normal} Invalid or no command specified")
-        sys.exit(1)
+    out=$(FIN_DESC=$desc FIN_FREQ=$freq FIN_AMOUNT=$amount update_file '
+    BEGIN {
+        A_desc = trim(ENVIRON["FIN_DESC"]); A_freq = freq_name(ENVIRON["FIN_FREQ"])
+        if (A_desc == "") fail("The description must not be empty.")
+        if (A_freq == "") fail("Unknown frequency \"" ENVIRON["FIN_FREQ"] "\". Use " FREQS ".")
+        A_amount = money(ENVIRON["FIN_AMOUNT"] + 0)
+    }
+    END {
+        if (failed) exit 1
+        id = maxid + 1
+        ADD_LINE = id "\t" A_freq "\t" A_amount "\t" A_desc
+        save(ENVIRON["FIN_OUT"])
+        print fmt == 1 ? "migrated" : "ok"
+        printf "%s\037%s\037%s\037%s\n", id, A_freq, A_amount, money(A_amount * FACTOR[A_freq])
+    }') || exit 1
+
+    handle_update "$out"
+    IFS=$'\x1f' read -r id norm_freq norm_amount monthly <<<"$report"
+    desc=$(printf '%s' "$desc" | awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); print }')
+    if [ "$norm_freq" = monthly ]; then
+        success "Added $id: $desc ($norm_amount monthly)"
+    else
+        success "Added $id: $desc ($norm_amount $norm_freq = $monthly per month)"
+    fi
+}
+
+do_delete() {
+    [ "$nargs" -gt 0 ] || usage_error "Command 'delete' needs at least one ID."
+    local id out line
+    for id in "${args[@]}"; do
+        case $id in
+        '' | *[!0-9]*) usage_error "Invalid ID '$id'. IDs are the numbers shown by 'finance list'." ;;
+        esac
+    done
+    [ -e "$config" ] || die "No entries in $(config_name) to delete."
+
+    out=$(FIN_IDS="${args[*]}" update_file '
+    END {
+        if (failed) exit 1
+        if (n == 0) fail("No entries in " FILE " to delete.")
+        split(ENVIRON["FIN_IDS"], ids, " ")
+        for (i in ids) {
+            id = ids[i] + 0
+            if (!(id in BYID)) fail("No entry with ID " ids[i] ". Run \"finance list\" to see the IDs.")
+            DROP[BYID[id]] = 1
+        }
+        save(ENVIRON["FIN_OUT"])
+        print fmt == 1 ? "migrated" : "ok"
+        for (k = 1; k <= n; k++)
+            if (k in DROP) print E_id[k] ": " E_desc[k] " (" E_amount[k] " " E_freq[k] ")"
+    }') || exit 1
+
+    handle_update "$out"
+    while IFS= read -r line; do
+        [ -n "$line" ] && success "Deleted $line"
+    done <<<"$report"
+}
+
+case $command in
+list | ls) do_list ;;
+add) do_add ;;
+delete | del | rm) do_delete ;;
+*) usage_error "Unknown command '$command'. Use list, add or delete." ;;
+esac
