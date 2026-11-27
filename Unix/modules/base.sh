@@ -2,7 +2,7 @@
 # Base requirements of all other modules, zoxide and the owned bash snippet.
 
 module base --core --required --after upgrade --desc "base requirements" \
-    --packages "ca-certificates git python unzip wget less curl gnupg fzf pipx" \
+    --packages "ca-certificates git python unzip wget less curl gnupg fzf pipx ssh" \
     --packages-debian "python3-venv"
 
 function base_prepare {
