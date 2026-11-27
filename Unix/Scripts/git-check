@@ -1,202 +1,329 @@
-#!/usr/bin/env python3
+#!/usr/bin/env bash
 
-# for exit
-import sys
-# subprocess for ssh execution
-import subprocess
-# compile for input parsing
-import argparse
-# Terminal for colorization
-from blessed import Terminal
-# Rich terminal
-from rich.console import Console
-from rich.table import Table
-# Regex
-import re
-# datetime parsing
-from dateutil import parser
-import datetime
+# Application: Git-Check
+# Description: Display a table showing whether branches are merged into the given branches
+# Usage: git check [options] BRANCH [BRANCH ...]   (see git check -h)
+# Requires: git, awk, sort, cut (bash 3.2 compatible)
 
-# Customize theme of inquirer
-term = Terminal()
+set -euo pipefail
 
-# console for rich
-console = Console()
+usage() {
+    cat <<'EOF'
+usage: git check [-h] [-s SINCE] [-i] [-f TAG] [-l | -r] [--merged | --unmerged] BRANCH [BRANCH ...]
 
+Display a table showing whether branches are merged into the given branches.
 
-# Helper for info log
-def info(msg: str):
-    print(f"[{term.aqua}+{term.normal}] {msg}")
+arguments:
+  BRANCH                Branch to check against, e.g. main or origin/main.
 
+options:
+  -h, --help            Show this help and exit.
+  -s, --since SINCE     Only show branches with commits newer than SINCE
+                        (YYYY-MM-DD, or anything git understands, e.g. "2 weeks ago").
+  -i, --ignore          Hide branches without a tag (Jira ID).
+  -f, --filter TAG      Only show branches with the given tag, e.g. PROJ-123.
+  -l, --local           Only look at local branches.
+  -r, --remote          Only look at remote branches.
+      --merged          Only show branches merged into every BRANCH.
+      --unmerged        Only show branches not merged into at least one BRANCH.
 
-# Helper for error log
-def error(msg: str):
-    print(f"[{term.red}E{term.normal}] {msg}")
+output:
+  Each BRANCH column shows "local / remote": whether the local branch and its
+  remote copy are merged into BRANCH. "-" means that copy does not exist.
+  Upstream shows how far the local branch is ahead (↑) or behind (↓) its upstream.
 
+configuration:
+  git config check.tagPattern REGEX   Tag pattern (default: [A-Z]+-[0-9]+)
+  git config check.tagLabel NAME      Tag column title (default: Jira ID, or Tag
+                                      when a custom pattern is set)
 
-# Helper for success log
-def success(msg: str):
-    print(f"[{term.green}!{term.normal}] {msg}")
+examples:
+  git check main                              All branches against main
+  git check --unmerged -s 2025-01-01 main     Unmerged branches since January
+  git check -f PROJ-123 main release          Where has PROJ-123 landed?
 
+Exit status is 0 on success, 1 on errors and 2 on invalid usage.
+Colors are disabled when output is not a terminal or NO_COLOR is set.
+Note: "git check --help" makes git look for a man page; use "git check -h".
+EOF
+}
 
-# Helper for command execution
-def run_cmd(args: [str]):
-    proc = subprocess.run(args, stdout=subprocess.PIPE, text=True)
-    return proc.returncode, proc.stdout
+error() {
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+        printf '[\033[31mE\033[0m] %s\n' "$1" >&2
+    else
+        printf '[E] %s\n' "$1" >&2
+    fi
+}
 
+die() {
+    error "$1"
+    exit 1
+}
 
-def get_sorted_branches(since: str | None, remote: bool):
-    flag = "-r" if remote else "-l"
-    code, output = run_cmd(["git", "branch", flag, "--sort=committerdate",
-                           "--format=%(committerdate:iso) %(refname:short)"])
-    if code != 0:
-        error("Failed to retrieve all branch names.")
-        sys.exit(1)
+usage_error() {
+    error "$1"
+    printf "    Run 'git check -h' for usage.\n" >&2
+    exit 2
+}
 
-    if since is not None:
-        since = parser.parse(
-            since, default=datetime.datetime(1978, 1, 1, 0, 0))
+since=""
+ignore=0
+filter=""
+mode=both
+state=""
+targets=()
 
-    branches = dict()
-    for line in output.splitlines():
-        if line.startswith('*'):
-            line = line[1:]
-        branch = line.strip()
-        b = branch.split(' ')
-        date = parser.parse(' '.join(b[0:2]))
-        if since is None or date > since:
-            if remote:
-                n = b[3].split('/')[0]
-                branches[b[3][len(n) + 1:]] = (date, n)
-            else:
-                branches[b[3]] = (date, None)
-    return branches
+while [ $# -gt 0 ]; do
+    case $1 in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -s | --since)
+        [ $# -ge 2 ] || usage_error "Option $1 needs a value."
+        since=$2
+        shift
+        ;;
+    --since=*) since=${1#*=} ;;
+    -i | --ignore) ignore=1 ;;
+    -f | --filter)
+        [ $# -ge 2 ] || usage_error "Option $1 needs a value."
+        filter=$2
+        shift
+        ;;
+    --filter=*) filter=${1#*=} ;;
+    -l | --local)
+        [ "$mode" != remote ] || usage_error "Options -l and -r cannot be combined."
+        mode=local
+        ;;
+    -r | --remote)
+        [ "$mode" != local ] || usage_error "Options -l and -r cannot be combined."
+        mode=remote
+        ;;
+    --merged | --unmerged)
+        [ -z "$state" ] || [ "$state" = "${1#--}" ] || usage_error "Options --merged and --unmerged cannot be combined."
+        state=${1#--}
+        ;;
+    --)
+        shift
+        targets+=("$@")
+        break
+        ;;
+    -?*) usage_error "Unknown option '$1'." ;;
+    *) targets+=("$1") ;;
+    esac
+    shift
+done
 
+[ ${#targets[@]} -gt 0 ] || usage_error "Missing BRANCH to check against."
 
-def get_all_known_branches(since: str | None):
-    branches = get_sorted_branches(since, False)
-    remote_branches = get_sorted_branches(since, True)
+git rev-parse --git-dir >/dev/null 2>&1 || die "Not inside a git repository."
 
-    combined = []
-    for k in branches:
-        v = branches[k]
-        if k in remote_branches:
-            if v[0] > remote_branches[k][0]:
-                combined.append((v[0], remote_branches[k][1], k, 'l'))
-            else:
-                combined.append(
-                    (remote_branches[k][0], remote_branches[k][1], k, 'r'))
-        else:
-            combined.append((v[0], v[1], k, 'l'))
+# Trim whitespace around the filter tag.
+filter=$(printf '%s' "$filter" | awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); print }')
 
-    for k in remote_branches:
-        v = remote_branches[k]
-        if k not in branches:
-            combined.append((v[0], v[1], k, 'r'))
+pattern=$(git config --get check.tagPattern || true)
+label=$(git config --get check.tagLabel || true)
+if [ -z "$label" ]; then
+    if [ -n "$pattern" ]; then label="Tag"; else label="Jira ID"; fi
+fi
+[ -n "$pattern" ] || pattern='[A-Z]+-[0-9]+'
 
-    return sorted(combined, key=lambda value: value[0], reverse=True)
+# Convert --since to a unix timestamp; -1 disables the filter.
+since_ts=-1
+if [ -n "$since" ]; then
+    # git treats a bare date as "that day at the current time", so pin it to midnight.
+    case $since in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) since="$since 00:00:00" ;;
+    esac
+    since_ts=$(git rev-parse --since="$since") || die "Failed to parse date '$since'."
+    since_ts=${since_ts#--max-age=}
+fi
 
+# Each line: refname, symref (set for origin/HEAD), unix time, local time, upstream, tracking.
+refs=$(git for-each-ref \
+    --format='%(refname)%09%(symref)%09%(committerdate:unix)%09%(committerdate:format-local:%Y-%m-%d %H:%M:%S)%09%(upstream)%09%(upstream:track,nobracket)' \
+    refs/heads refs/remotes) || die "Failed to retrieve all branch names."
 
-def get_all_merged_branches_of(branch: str):
-    if isinstance(branch, str):
-        code, output = run_cmd(["git", "branch", "-l", "--merged", branch])
-        if code != 0:
-            error("Failed to retrieve all merged branch names.")
-            sys.exit(1)
+# Each line: target index, refname of a branch merged into that target.
+merged=""
+i=0
+for target in "${targets[@]}"; do
+    i=$((i + 1))
+    out=$(git for-each-ref --merged="$target" --format="$i%09%(refname)" \
+        refs/heads refs/remotes 2>/dev/null) ||
+        die "Failed to retrieve branches merged into '$target'. Does it exist?"
+    merged="$merged$out"$'\n'
+done
 
-        # Get all branch names
-        merged = []
-        for line in output.splitlines():
-            b = line.strip()
-            merged.append(b)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    color=1
+else
+    color=0
+fi
 
-        code, output = run_cmd(["git", "branch", "-r", "--merged", branch])
-        if code != 0:
-            error("Failed to retrieve all merged branch names.")
-            sys.exit(1)
+# Column titles and kinds; the kind decides alignment and coloring.
+header="$label"$'\t'"Date"
+kinds="tag"$'\t'"date"
+if [ "$mode" != local ]; then
+    header="$header"$'\t'"Remote"
+    kinds="$kinds"$'\t'"remote"
+fi
+header="$header"$'\t'"Branch"
+kinds="$kinds"$'\t'"branch"
+if [ "$mode" != remote ]; then
+    header="$header"$'\t'"Upstream"
+    kinds="$kinds"$'\t'"track"
+fi
+for target in "${targets[@]}"; do
+    header="$header"$'\t'"$target"
+    kinds="$kinds"$'\t'"target"
+done
 
-        # Get all branch names
-        for line in output.splitlines():
-            b = line.strip()
-            merged.append(b)
-        return merged
-    else:
-        merged = []
-        for b in branch:
-            merged.append((b, get_all_merged_branches_of(b)))
-        return merged
+# Stage 1: combine local and remote branches, apply filters and compute the
+# cells. The first output column is the unix time, used for sorting.
+combine='
+BEGIN {
+    FS = OFS = "\t"
+    since = ENVIRON["GC_SINCE"] + 0; filter = ENVIRON["GC_FILTER"]; pat = ENVIRON["GC_PATTERN"]
+    mode = ENVIRON["GC_MODE"]; state = ENVIRON["GC_STATE"]; ntargets = ENVIRON["GC_TARGETS"] + 0
+}
+FNR == 1 { file++ }
+file == 1 && $1 ~ /^refs\/heads\// {
+    if (mode == "remote") next
+    name = substr($1, 12)
+    lt[name] = $3 + 0; ld[name] = $4; names[name] = 1
+    # Tracking; U and D are replaced by arrows when rendering.
+    if ($5 == "") track[name] = ""
+    else if ($6 == "") track[name] = "in sync"
+    else if ($6 == "gone") track[name] = "gone"
+    else { s = $6; gsub(/ahead /, "U", s); gsub(/behind /, "D", s); gsub(/, /, " ", s); track[name] = s }
+    next
+}
+file == 1 && $1 ~ /^refs\/remotes\// {
+    if (mode == "local" || $2 != "") next
+    full = substr($1, 14)
+    rem = full; sub(/\/.*/, "", rem)
+    name = substr(full, length(rem) + 2)
+    if (name == "") next
+    # With several remotes carrying the same branch, the newest one wins.
+    if (!(name in rt) || $3 + 0 >= rt[name]) { rt[name] = $3 + 0; rd[name] = $4; rr[name] = rem }
+    names[name] = 1
+    next
+}
+file == 2 && $2 ~ /^refs\/heads\// { ml[$1, substr($2, 12)] = 1; next }
+file == 2 && $2 ~ /^refs\/remotes\// { mr[$1, substr($2, 14)] = 1; next }
+END {
+    for (b in names) {
+        if ((b in lt) && (!(b in rt) || lt[b] > rt[b])) { t = lt[b]; d = ld[b] }
+        else { t = rt[b]; d = rd[b] }
+        if (t <= since) continue
 
+        tag = match(b, pat) ? substr(b, RSTART, RLENGTH) : ""
+        if (filter == "" && tag == "" && ENVIRON["GC_IGNORE"] == 1) continue
+        if (filter != "" && tag != filter) continue
 
-def create_table(names: [str]):
-    table = Table(show_header=True, header_style="bold cyan")
-    table.add_column("Jira ID", justify="left")
-    table.add_column("Date", justify="center")
-    table.add_column("Remote", justify="center")
-    table.add_column("Branch", justify="left")
-    for n in names:
-        table.add_column(n, justify="center")
-    return table
+        cells = ""; all = 1
+        for (i = 1; i <= ntargets; i++) {
+            lc = !(b in lt) ? "-" : (((i, b) in ml) ? "Yes" : "No")
+            rc = !(b in rr) ? "-" : (((i, rr[b] "/" b) in mr) ? "Yes" : "No")
+            if (mode == "local") cell = lc
+            else if (mode == "remote") cell = rc
+            else cell = lc " / " rc
+            if (cell ~ /No/) all = 0
+            cells = cells OFS cell
+        }
+        if (state == "merged" && !all) continue
+        if (state == "unmerged" && all) continue
 
+        line = t OFS (tag == "" ? "None" : tag) OFS d
+        if (mode != "local") line = line OFS ((b in rr) ? rr[b] : "")
+        line = line OFS b
+        if (mode != "remote") line = line OFS ((b in track) ? track[b] : "")
+        print line cells
+    }
+}'
 
-def display_table(table: Table, branches: [(str, str | None, str, str)], merged: [(str, [str])], ignore: bool, filter: str):
-    pattern = '([A-Z]+-[0-9]+)'
-    for b in branches:
-        g = re.search(pattern, b[2])
-        if filter is None and g is None and ignore:
-            continue
-        if filter is not None and (g is None or g.group().strip() != filter.strip()):
-            continue
+# Stage 2: render the sorted rows as a table, followed by a legend and summary.
+render='
+function rep(s, n,   r) { r = ""; while (n-- > 0) r = r s; return r }
+function border(l, h, m, r,   i, s) {
+    s = l
+    for (i = 1; i <= ncols; i++) s = s rep(h, w[i] + 2) (i < ncols ? m : r)
+    print s
+}
+function pad(s, i,   gap, left) {
+    gap = w[i] - length(s)
+    if (kind[i] == "tag" || kind[i] == "branch") return s rep(" ", gap)
+    left = int(gap / 2)
+    return rep(" ", left) s rep(" ", gap - left)
+}
+function paint(s, code) { return color ? "\033[" code "m" s "\033[0m" : s }
+function cell(s, i,   c) {
+    c = pad(s, i)
+    if (kind[i] == "tag") return paint(c, s == "None" ? "90" : "33")
+    if (kind[i] == "track") {
+        c = paint(c, s == "gone" ? "31" : s == "in sync" ? "90" : "33")
+        gsub(/U/, "↑", c); gsub(/D/, "↓", c)
+        return c
+    }
+    if (kind[i] == "target") {
+        gsub(/Yes/, paint("Yes", "32"), c); gsub(/No/, paint("No", "31"), c)
+        gsub(/-/, paint("-", "90"), c)
+    }
+    return c
+}
+function line(cells, isheader,   i, s, sep) {
+    sep = isheader ? "┃" : "│"
+    s = sep
+    for (i = 1; i <= ncols; i++)
+        s = s " " (isheader ? paint(pad(cells[i], i), "1;36") : cell(cells[i], i)) " " sep
+    print s
+}
+BEGIN {
+    FS = "\t"; color = ENVIRON["GC_COLOR"] == 1
+    ncols = split(ENVIRON["GC_HEADER"], hdr, "\t")
+    split(ENVIRON["GC_KINDS"], kind, "\t")
+    for (i = 1; i <= ncols; i++) w[i] = length(hdr[i])
+}
+{
+    rows[NR] = $0
+    for (i = 1; i <= ncols; i++) if (length($i) > w[i]) w[i] = length($i)
+}
+END {
+    if (NR == 0) { print "No branches match."; exit }
 
-        tag = "[yellow]" + g.group() + \
-            "[/yellow]" if g is not None else '[#444444]None[/#444444]'
+    border("┏", "━", "┳", "┓")
+    line(hdr, 1)
+    border("┡", "━", "╇", "┩")
+    all = 0; ntargets = 0
+    for (r = 1; r <= NR; r++) {
+        split(rows[r], cells, "\t")
+        line(cells, 0)
+        ok = 1
+        for (i = 1; i <= ncols; i++) if (kind[i] == "target" && cells[i] ~ /No/) ok = 0
+        all += ok
+    }
+    border("└", "─", "┴", "┘")
 
-        row = [tag, b[0].strftime("%Y-%m-%d %H:%M:%S"), b[1], b[2]]
-        for m in merged:
-            local = b[2] in m[1]
-            entry = "[green]Yes[/green]" if local else "[red]No[/red]"
+    targets = ""
+    for (i = 1; i <= ncols; i++) {
+        if (kind[i] != "target") continue
+        ntargets++
+        targets = targets (targets == "" ? "" : ", ") hdr[i]
+    }
+    if (ENVIRON["GC_MODE"] == "both")
+        print paint("Cells: local / remote branch merged into the column branch (\"-\" = no such branch).", "90")
+    printf "%d %s, %d merged into %s%s\n", NR, (NR == 1 ? "branch" : "branches"), all,
+        (ntargets > 1 ? "all of " : ""), targets
+}'
 
-            if b[1]:
-                br = b[1] + "/" + b[2]
-                if br in m[1]:
-                    entry += " / [green]Yes[/green]"
-                else:
-                    entry += " / [red]No[/red]"
-            row.append(entry)
-        table.add_row(*row)
-    console.print(table)
+export GC_SINCE=$since_ts GC_FILTER=$filter GC_IGNORE=$ignore GC_TARGETS=${#targets[@]}
+export GC_PATTERN=$pattern GC_MODE=$mode GC_STATE=$state
+export GC_HEADER=$header GC_KINDS=$kinds GC_COLOR=$color
 
-
-def get_all_branches_with_remote():
-    code, output = run_cmd(
-        ["git", "for-each-ref", "--format=%(refname:short) %(upstream:short)"])
-    if code != 0:
-        error("Failed to retrieve assigned remote origins for branches.")
-        sys.exit(1)
-
-    origins = dict()
-    for line in output.splitlines():
-        b = line.strip().split()
-        if len(b) > 1:
-            origins[b[0]] = b[1]
-    return origins
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Display table showing if branches are merged into given branches.")
-    parser.add_argument("-s", "--since", type=str,
-                        help="Only show branches newer than the given timestamp YYYY-MM-DD.")
-    parser.add_argument("-i", "--ignore", action="store_true",
-                        help="Ignore all branches without an associated tag.")
-    parser.add_argument("-f", "--filter",
-                        help="Filter by given tag.")
-    parser.add_argument(
-        "BRANCH", help="Branch name to check against.", type=str, nargs='+')
-    args = parser.parse_args()
-
-    branches = get_all_known_branches(args.since)
-    merged = get_all_merged_branches_of(args.BRANCH)
-    table = create_table([args.BRANCH] if isinstance(
-        args.BRANCH, str) else args.BRANCH)
-
-    display_table(table, branches, merged, args.ignore, args.filter)
+awk "$combine" <(printf '%s\n' "$refs") <(printf '%s' "$merged") |
+    sort -t "$(printf '\t')" -k1,1nr |
+    cut -f2- |
+    awk "$render"

@@ -1,17 +1,72 @@
 #!/usr/bin/env bash
 
+# Application: Git-Hooks
+# Description: Link the repository's .git-hooks/ into .git/hooks through a wrapper
+# Usage: git hooks [install|uninstall|status] [options]   (see git hooks -h)
+# Requires: git (bash 3.2 compatible)
+
+set -uo pipefail
+
+usage() {
+    cat <<'EOF'
+usage: git hooks [-h] [install | uninstall | status] [-y | --no-clang-format] [-f] [-v]
+
+Run hooks stored in the repository's .git-hooks/ directory. Every hook in
+.git/hooks becomes a link to .git-hooks/hooks-wrapper, which runs your own
+untracked .git/hooks/<hook>.local first and then .git-hooks/<hook>.
+
+commands:
+  install               Create the wrapper and link all hooks (default).
+                        Existing hooks are kept as <hook>.local.
+  uninstall             Remove the links and restore <hook>.local hooks.
+                        Also removes the files install created (unless
+                        modified or tracked by git) and .git-hooks/ if empty.
+  status                Show which hooks are linked and what each one runs.
+
+options:
+  -h, --help            Show this help and exit.
+  -y, --yes             Don't ask; install the clang-format pre-commit hook.
+      --no-clang-format Don't ask; skip the clang-format pre-commit hook.
+  -f, --force           Replace a .git-hooks/pre-commit that differs from the
+                        clang-format hook (it is kept by default).
+  -v, --verbose         List every hook instead of only changes.
+
+examples:
+  git hooks                     Install, asking about the clang-format hook
+  git hooks install -y          Install without asking
+  git hooks status -v           Show the state of every hook
+
+Exit status is 0 on success, 1 on errors and 2 on invalid usage.
+Colors are disabled when output is not a terminal or NO_COLOR is set.
+Note: "git hooks --help" makes git look for a man page; use "git hooks -h".
+EOF
+}
+
+# --- generated files --------------------------------------------------------
+
 hook_wrapper() {
     cat <<'WRAPPER'
 #!/usr/bin/env bash
 
-if [ -x "$0.local" ]; then
-    "$0.local" "$@" || exit $?
-fi
+# Installed by git-hooks. Runs .git/hooks/<hook>.local, then .git-hooks/<hook>.
 
+LOCAL="$0.local"
 HOOK="$(dirname "$(readlink -f "$0")")/$(basename "$0")"
-if [ -x "$HOOK" ]; then
-    "$HOOK" "$@" || exit $?
+[ -x "$LOCAL" ] || LOCAL=""
+[ -x "$HOOK" ] || HOOK=""
+
+if [ -n "$LOCAL" ] && [ -n "$HOOK" ] && [ ! -t 0 ]; then
+    # Some hooks (pre-push, post-rewrite, ...) read stdin; give both hooks a copy.
+    input=$(mktemp) || exit 1
+    trap 'rm -f "$input"' EXIT
+    cat >"$input"
+    "$LOCAL" "$@" <"$input" || exit $?
+    "$HOOK" "$@" <"$input" || exit $?
+else
+    if [ -n "$LOCAL" ]; then "$LOCAL" "$@" || exit $?; fi
+    if [ -n "$HOOK" ]; then "$HOOK" "$@" || exit $?; fi
 fi
+exit 0
 WRAPPER
 }
 
@@ -19,18 +74,27 @@ hook_clang_format() {
     cat <<'HOOK'
 #!/usr/bin/env bash
 
-script_dir=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+# pre-commit hook installed by git-hooks: check staged C/C++ files with clang-format.
 
-cd "$script_dir/../" || exit 1
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    RED=$'\e[31m' YELLOW=$'\e[33m' GREEN=$'\e[32m' CYAN=$'\e[36m' BOLD=$'\e[1;97m' RESET=$'\e[0m'
+else
+    RED="" YELLOW="" GREEN="" CYAN="" BOLD="" RESET=""
+fi
 
-if ! command -v clang-format > /dev/null 2>&1; then
-    echo -e "\n\e[31m  ERROR: Commit aborted. Formatter clang-format is missing. Please install clang-format for style check.\e[0m\n"
+error() { printf '\n%s  ERROR: %s%s\n\n' "$RED" "$1" "$RESET"; }
+notice() { printf '\n%s  NOTICE: %s%s\n\n' "$YELLOW" "$1" "$RESET"; }
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+if ! command -v clang-format >/dev/null 2>&1; then
+    error "Commit aborted. clang-format is missing. Please install clang-format v18+ for the style check."
     exit 1
 fi
 
 version=$(clang-format --version | grep -oE '[0-9]+' | head -1)
 if [ "${version:-0}" -lt 18 ]; then
-    echo -e "\n\e[31m  ERROR: Commit aborted. Only clang-format v18+ is supported. Please update clang-format.\e[0m\n"
+    error "Commit aborted. Only clang-format v18+ is supported (found v${version:-?}). Please update clang-format."
     exit 1
 fi
 
@@ -39,141 +103,401 @@ if [ -f .clang-format ]; then
 elif [ -f _clang-format ]; then
     style_file=_clang-format
 else
-    echo -e "\n\e[33m  NOTICE: No .clang-format or _clang-format in repository root. Skipping clang-format style check.\e[0m\n"
+    notice "No .clang-format or _clang-format in repository root. Skipping clang-format style check."
     exit 0
 fi
 
-# Print the clang-format output for a staged file, or fail with its error.
-format_staged() {
-    git show ":$1" | clang-format --style="file:${style_file}" --Werror
-}
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
 
 files=()
 while IFS= read -r file; do
-    if ! errors=$(format_staged "$file" 2>&1 >/dev/null); then
-        echo -e "\n\e[31m  ERROR: Commit aborted. clang-format failed on ${file}:\e[0m\n"
-        printf "%s\n" "$errors" | sed 's/^/    /'
+    git show ":$file" >"$tmp/staged"
+    if ! clang-format --style="file:$style_file" --Werror <"$tmp/staged" >"$tmp/formatted" 2>"$tmp/errors"; then
+        error "Commit aborted. clang-format failed on $file:"
+        sed 's/^/    /' "$tmp/errors"
         echo
         exit 1
     fi
-    if ! cmp -s <(git show ":${file}") <(format_staged "$file"); then
-        files+=("${file}")
+    if ! cmp -s "$tmp/staged" "$tmp/formatted"; then
+        diff -u --label "a/$file (staged)" --label "b/$file (formatted)" \
+            "$tmp/staged" "$tmp/formatted" >"$tmp/diff.${#files[@]}"
+        files+=("$file")
     fi
-done < <(git diff --cached --name-only --diff-filter=ACMRT | grep -E "\.(c|cpp|cxx|cc|h|hpp|hxx)$")
+done < <(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT |
+    grep -E '\.(c|cpp|cxx|cc|h|hpp|hxx)$')
 
-if [ "${#files[@]}" -gt 0 ]; then
-    echo -e "\n  \e[33mAffected files:\e[0m\n"
-    for file in "${files[@]}"; do
-        printf "    - %s\n\n" "$file"
+[ "${#files[@]}" -eq 0 ] && exit 0
 
-        lnum=1
-        while IFS= read -r line; do
-            if [ $lnum -lt 3 ]; then
-                echo -e "          | \e[01;97m$line\e[0m"
-            elif [ $lnum -eq 3 ]; then
-                echo -e "          | \e[36m$line\e[0m"
-            elif [[ $line == +* ]]; then
-                echo -e "          | \e[32m$line\e[0m"
-            elif [[ $line == -* ]]; then
-                echo -e "          | \e[31m$line\e[0m"
-            else
-                echo -e "          | $line"
-            fi
-            lnum=$((lnum+1))
-        done < <(diff --color -u <(git show ":${file}") <(format_staged "$file"))
-        echo
-    done
-    echo -e "\e[31m  ERROR: Commit aborted. Changes do not match with code style. Run clang-format first.\e[0m\n"
-    exit 1
-fi
+printf '\n  %sAffected files:%s\n\n' "$YELLOW" "$RESET"
+for i in "${!files[@]}"; do
+    printf '    - %s\n\n' "${files[i]}"
+    while IFS= read -r line; do
+        case $line in
+        '--- '* | '+++ '*) printf '          | %s%s%s\n' "$BOLD" "$line" "$RESET" ;;
+        '@@'*) printf '          | %s%s%s\n' "$CYAN" "$line" "$RESET" ;;
+        +*) printf '          | %s%s%s\n' "$GREEN" "$line" "$RESET" ;;
+        -*) printf '          | %s%s%s\n' "$RED" "$line" "$RESET" ;;
+        *) printf '          | %s\n' "$line" ;;
+        esac
+    done <"$tmp/diff.$i"
+    echo
+done
+
+quoted=$(printf ' %q' "${files[@]}")
+error "Commit aborted. Staged changes do not match the code style. Fix them with:"
+printf '      clang-format -i --style=file:%s%s && git add%s\n\n' "$style_file" "$quoted" "$quoted"
+exit 1
 HOOK
 }
 
-if ! ROOT_DIR=$(git rev-parse --show-toplevel 2>/dev/null); then
-    echo -e "\e[31mERROR: Not inside a git repository.\e[0m" 1>&2
-    exit 1
+# --- output helpers ---------------------------------------------------------
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET=$'\033[0m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m' C_AQUA=$'\033[36m' C_DIM=$'\033[90m'
+else
+    C_RESET="" C_GREEN="" C_YELLOW="" C_AQUA="" C_DIM=""
 fi
-GIT_DIR=$(realpath "$(git rev-parse --git-common-dir)")
+
+info() { printf '[%s+%s] %s\n' "$C_AQUA" "$C_RESET" "$*"; }
+success() { printf '[%s!%s] %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '[%sW%s] %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+verbose() { [ "$verbose" = 1 ] && printf '    %s\n' "$*"; return 0; }
+
+error() {
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+        printf '[\033[31mE\033[0m] %s\n' "$*" >&2
+    else
+        printf '[E] %s\n' "$*" >&2
+    fi
+}
+
+die() {
+    error "$1"
+    exit 1
+}
+
+usage_error() {
+    error "$1"
+    printf "    Run 'git hooks -h' for usage.\n" >&2
+    exit 2
+}
+
+# Ask a yes/no question on stderr; $2 is the default (y or n) used without a terminal.
+ask() {
+    local answer
+    if [ ! -t 0 ]; then
+        [ "$2" = y ]
+        return
+    fi
+    if [ "$2" = y ]; then
+        printf '[%s?%s] %s [Y/n] ' "$C_AQUA" "$C_RESET" "$1" >&2
+    else
+        printf '[%s?%s] %s [y/N] ' "$C_AQUA" "$C_RESET" "$1" >&2
+    fi
+    read -r answer || answer=""
+    case ${answer:-$2} in
+    y | Y | yes | Yes) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# --- arguments --------------------------------------------------------------
+
+command=""
+clang=ask
+force=0
+verbose=0
+
+while [ $# -gt 0 ]; do
+    case $1 in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -y | --yes) clang=yes ;;
+    --no-clang-format) clang=no ;;
+    -f | --force) force=1 ;;
+    -v | --verbose) verbose=1 ;;
+    install | uninstall | status)
+        [ -z "$command" ] || usage_error "Only one command allowed, got '$command' and '$1'."
+        command=$1
+        ;;
+    -*) usage_error "Unknown option '$1'." ;;
+    *) usage_error "Unknown command '$1'. Use install, uninstall or status." ;;
+    esac
+    shift
+done
+command=${command:-install}
+
+if ! ROOT_DIR=$(git rev-parse --show-toplevel 2>/dev/null); then
+    die "Not inside a git repository."
+fi
+GIT_DIR=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
 GIT_HOOK_DIR="${ROOT_DIR}/.git-hooks"
+WRAPPER="${GIT_HOOK_DIR}/hooks-wrapper"
+HOOK_DIR="${GIT_DIR}/hooks"
 
 HOOK_NAMES=(
     "applypatch-msg"
-    "commit-msg"
-    "post-applypatch"
-    "post-commit"
-    "post-merge"
-    "post-receive"
-    "post-update"
-    "post-checkout"
-    "prepare-commit-msg"
     "pre-applypatch"
-    "pre-auto-gc"
+    "post-applypatch"
     "pre-commit"
     "pre-merge-commit"
-    "pre-push"
+    "prepare-commit-msg"
+    "commit-msg"
+    "post-commit"
     "pre-rebase"
+    "post-checkout"
+    "post-merge"
+    "pre-push"
     "pre-receive"
-    "prepare-commit"
-    "push-to-checkout"
     "update"
+    "post-receive"
+    "post-update"
+    "push-to-checkout"
+    "pre-auto-gc"
+    "post-rewrite"
+    "sendemail-validate"
 )
+# Hooks that older versions linked but that git does not know.
+LEGACY_HOOK_NAMES=("prepare-commit")
+# cksum of clang-format hooks written by older versions, so uninstall knows
+# they are unmodified and may be removed.
+LEGACY_CLANG_CKSUMS=("4256524999 1832" "1170925085 2408")
 
 cd "${ROOT_DIR}" || exit 1
 
-echo ""
-if [ -z "$1" ] || [ "$1" == "install" ]; then
-    echo -e "  \e[34mInstall git hooks\e[0m\n"
+# Show a path relative to the repository root where possible.
+rel() {
+    case $1 in
+    "$ROOT_DIR"/*) printf '%s' "${1#"$ROOT_DIR"/}" ;;
+    *) printf '%s' "$1" ;;
+    esac
+}
 
-    mkdir -p "${GIT_HOOK_DIR}"
-    hook_wrapper >"${GIT_HOOK_DIR}/hooks-wrapper"
-    chmod +x "${GIT_HOOK_DIR}/hooks-wrapper"
+# True if $1 is a link to a hooks-wrapper created by this script.
+is_ours() {
+    [ -L "$1" ] || return 1
+    case $(readlink "$1") in
+    */.git-hooks/hooks-wrapper) return 0 ;;
+    *) return 1 ;;
+    esac
+}
 
-    echo -ne "  \e[34m    Install PRE_COMMIT hook for clang-format? [Y/n] \e[0m" 1>&2
-    read -r value
-    if [ -z "$value" ] || [ "$value" == "y" ] || [ "$value" == "Y" ]; then
-        echo -n "          Install hook ... "
-        (hook_clang_format >"${GIT_HOOK_DIR}/pre-commit" && chmod +x "${GIT_HOOK_DIR}/pre-commit" && echo -e "\e[32minstalled\e[0m") || echo -e "\e[31mfailed\e[0m"
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+check_hooks_path() {
+    local hooks_path
+    hooks_path=$(git config --get core.hooksPath || true)
+    if [ -n "$hooks_path" ]; then
+        warn "core.hooksPath is set to '$hooks_path', so git ignores $(rel "$HOOK_DIR")."
+        warn "Unset it with: git config --unset core.hooksPath"
     fi
-    echo ""
+}
 
-    HOOK_DIR="${GIT_DIR}/hooks"
-    mkdir -p "${HOOK_DIR}"
+# --- commands ---------------------------------------------------------------
 
-    for hook in "${HOOK_NAMES[@]}"; do
-        echo -e "  \e[34m    Check hook $HOOK_DIR/$hook\e[0m"
-        if [ ! -h "$HOOK_DIR/$hook" ] && [ -x "$HOOK_DIR/$hook" ]; then
-            echo -e "          Move existing hook $HOOK_DIR/$hook to $HOOK_DIR/$hook.local"
-            mv "$HOOK_DIR/$hook" "$HOOK_DIR/$hook.local"
-        fi
-        echo -e "          Create symlink from $HOOK_DIR/$hook to ${GIT_HOOK_DIR}/hooks-wrapper"
-        ln -s -f "${GIT_HOOK_DIR}/hooks-wrapper" "$HOOK_DIR/$hook"
-        echo ""
-    done
-elif [ "$1" == "uninstall" ]; then
-    echo -e "  \e[33mUninstall git hooks\e[0m\n"
+do_install() {
+    local hook link generated want_clang
+    local linked=0 already=0 moved=() skipped=()
 
-    if [ ! -d "${GIT_HOOK_DIR}" ]; then
-        echo -e "  \e[34m   No hooks installed.\e[0m"
-        exit 1
+    info "Installing hooks into $(rel "$HOOK_DIR")"
+    check_hooks_path
+
+    mkdir -p "$GIT_HOOK_DIR" "$HOOK_DIR" || die "Failed to create hook directories."
+
+    generated=$(hook_wrapper)
+    if [ ! -f "$WRAPPER" ] || [ "$(cat "$WRAPPER")" != "$generated" ]; then
+        printf '%s\n' "$generated" >"$WRAPPER" && chmod +x "$WRAPPER" ||
+            die "Failed to write $(rel "$WRAPPER")."
+        verbose "Wrote $(rel "$WRAPPER")"
     fi
 
-    HOOK_DIR="${GIT_DIR}/hooks"
-    for hook in "${HOOK_NAMES[@]}"; do
-        echo -e "  \e[34m    Check hook $HOOK_DIR/$hook\e[0m"
-        if [ -L "$HOOK_DIR/$hook" ] && [ "$(realpath "$HOOK_DIR/$hook")" == "$(realpath "${GIT_HOOK_DIR}/hooks-wrapper")" ]; then
-            echo -e "          Remove symlink $HOOK_DIR/$hook"
-            rm "$HOOK_DIR/$hook"
+    case $clang in
+    yes) want_clang=1 ;;
+    no) want_clang=0 ;;
+    *) if ask "Install pre-commit hook for clang-format?" y; then want_clang=1; else want_clang=0; fi ;;
+    esac
 
-            if [ -e "$HOOK_DIR/$hook.local" ]; then
-                echo -e "          Restore $HOOK_DIR/$hook.local as $HOOK_DIR/$hook"
-                mv "$HOOK_DIR/$hook.local" "$HOOK_DIR/$hook"
-            fi
+    if [ "$want_clang" = 1 ]; then
+        local target="$GIT_HOOK_DIR/pre-commit"
+        generated=$(hook_clang_format)
+        if [ -f "$target" ] && [ "$(cat "$target")" = "$generated" ]; then
+            info "clang-format pre-commit hook is already installed."
+        elif [ -e "$target" ] && [ "$force" = 0 ] &&
+            ! ask "$(rel "$target") exists and differs from the clang-format hook. Replace it?" n; then
+            warn "Kept existing $(rel "$target"); use --force to replace it."
         else
-            echo -e "          Nothing to do for $HOOK_DIR/$hook"
+            printf '%s\n' "$generated" >"$target" && chmod +x "$target" ||
+                die "Failed to write $(rel "$target")."
+            success "Installed clang-format pre-commit hook as $(rel "$target")"
         fi
-        echo ""
+    fi
+
+    for hook in "${LEGACY_HOOK_NAMES[@]}"; do
+        if is_ours "$HOOK_DIR/$hook"; then
+            rm "$HOOK_DIR/$hook" && verbose "$hook: removed obsolete link"
+        fi
     done
-else
-    echo -e "  \e[31mERROR: Invalid arguments specified '$*'\e[0m\n"
-    exit 1
-fi
+
+    for hook in "${HOOK_NAMES[@]}"; do
+        link="$HOOK_DIR/$hook"
+        if is_ours "$link"; then
+            already=$((already + 1))
+            verbose "$hook: already linked"
+            continue
+        fi
+        if exists "$link"; then
+            if exists "$link.local"; then
+                skipped+=("$hook")
+                continue
+            fi
+            mv "$link" "$link.local" || die "Failed to move $(rel "$link") to $(rel "$link.local")."
+            moved+=("$hook")
+        fi
+        ln -s "$WRAPPER" "$link" || die "Failed to link $(rel "$link")."
+        linked=$((linked + 1))
+        verbose "$hook: linked"
+    done
+
+    if [ "$linked" -gt 0 ]; then
+        local suffix=""
+        [ "$already" -gt 0 ] && suffix=" ($already already linked)"
+        success "Linked $linked hooks to $(rel "$WRAPPER")$suffix"
+    else
+        success "All ${#HOOK_NAMES[@]} hooks are already linked to $(rel "$WRAPPER")"
+    fi
+    for hook in ${moved[@]+"${moved[@]}"}; do
+        info "Moved your existing $hook hook to $hook.local; it still runs first."
+    done
+    for hook in ${skipped[@]+"${skipped[@]}"}; do
+        warn "Skipped $hook: both $(rel "$HOOK_DIR/$hook") and $hook.local exist. Merge them and rerun."
+    done
+}
+
+# True if $1 is the clang-format hook written by this or an older version.
+is_generated_clang_hook() {
+    local sum known
+    [ "$(cat "$1")" = "$(hook_clang_format)" ] && return 0
+    sum=$(cksum <"$1")
+    for known in "${LEGACY_CLANG_CKSUMS[@]}"; do
+        [ "$sum" = "$known" ] && return 0
+    done
+    return 1
+}
+
+# Remove the files install created in .git-hooks/, then the directory if empty.
+# Files that were modified or are tracked by git are kept.
+remove_generated() {
+    local name file kept=() left
+    [ -d "$GIT_HOOK_DIR" ] || return 0
+
+    for name in hooks-wrapper pre-commit; do
+        file="$GIT_HOOK_DIR/$name"
+        [ -f "$file" ] || continue
+        if [ "$name" = pre-commit ] && ! is_generated_clang_hook "$file"; then
+            verbose "$name: kept $(rel "$file"), not the generated clang-format hook"
+            continue
+        fi
+        if git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+            kept+=("$(rel "$file")")
+            continue
+        fi
+        rm "$file" || die "Failed to remove $(rel "$file")."
+        success "Removed $(rel "$file")"
+    done
+
+    for file in ${kept[@]+"${kept[@]}"}; do
+        info "Kept $file because it is tracked by git."
+    done
+
+    if rmdir "$GIT_HOOK_DIR" 2>/dev/null; then
+        success "Removed empty $(rel "$GIT_HOOK_DIR")/"
+    else
+        left=$(cd "$GIT_HOOK_DIR" && ls -A | head -n 5 | tr '\n' ' ')
+        info "Kept $(rel "$GIT_HOOK_DIR")/ because it is not empty: ${left% }"
+    fi
+}
+
+do_uninstall() {
+    local hook link removed=0 restored=()
+
+    info "Uninstalling hooks from $(rel "$HOOK_DIR")"
+    for hook in "${HOOK_NAMES[@]}" "${LEGACY_HOOK_NAMES[@]}"; do
+        link="$HOOK_DIR/$hook"
+        if ! is_ours "$link"; then
+            verbose "$hook: not linked"
+            continue
+        fi
+        rm "$link" || die "Failed to remove $(rel "$link")."
+        removed=$((removed + 1))
+        verbose "$hook: removed link"
+        if exists "$link.local"; then
+            mv "$link.local" "$link" || die "Failed to restore $(rel "$link.local")."
+            restored+=("$hook")
+        fi
+    done
+
+    if [ "$removed" = 0 ]; then
+        info "No hooks were linked."
+    else
+        success "Removed $removed hook links"
+    fi
+    for hook in ${restored[@]+"${restored[@]}"}; do
+        info "Restored $hook from $hook.local"
+    done
+    remove_generated
+}
+
+do_status() {
+    local hook link runs linked=0 rows=() unlinked=() width=0
+
+    info "Hooks directory: $(rel "$HOOK_DIR")"
+    check_hooks_path
+    if [ ! -x "$WRAPPER" ]; then
+        warn "Wrapper $(rel "$WRAPPER") is missing; run 'git hooks install'."
+    fi
+
+    for hook in "${HOOK_NAMES[@]}"; do
+        [ ${#hook} -gt "$width" ] && width=${#hook}
+    done
+
+    for hook in "${HOOK_NAMES[@]}"; do
+        link="$HOOK_DIR/$hook"
+        runs=""
+        if is_ours "$link"; then
+            linked=$((linked + 1))
+            [ -x "$link.local" ] && runs="$(rel "$link.local")"
+            [ -x "$GIT_HOOK_DIR/$hook" ] && runs="${runs:+$runs, then }$(rel "$GIT_HOOK_DIR/$hook")"
+        else
+            unlinked+=("$hook")
+            if [ -x "$link" ]; then
+                runs="$(rel "$link") ${C_YELLOW}(not linked)${C_RESET}"
+            fi
+            if [ -x "$GIT_HOOK_DIR/$hook" ]; then
+                runs="${runs:+$runs; }${C_YELLOW}$(rel "$GIT_HOOK_DIR/$hook") does not run (not linked)${C_RESET}"
+            fi
+        fi
+        if [ -n "$runs" ] || [ "$verbose" = 1 ]; then
+            rows+=("$(printf "    %-${width}s  %s" "$hook" "${runs:-${C_DIM}nothing${C_RESET}}")")
+        fi
+    done
+
+    info "$linked/${#HOOK_NAMES[@]} hooks linked to $(rel "$WRAPPER")"
+    if [ ${#rows[@]} -gt 0 ]; then
+        if [ "$verbose" = 1 ]; then info "Hooks:"; else info "Hooks that run:"; fi
+        printf '%s\n' "${rows[@]}"
+    else
+        info "No hooks run; add executable hooks to $(rel "$GIT_HOOK_DIR")/."
+    fi
+    if [ ${#unlinked[@]} -gt 0 ] && [ "$linked" -gt 0 ]; then
+        warn "Not linked: ${unlinked[*]}. Run 'git hooks install' to link them."
+    fi
+}
+
+case $command in
+install) do_install ;;
+uninstall) do_uninstall ;;
+status) do_status ;;
+esac

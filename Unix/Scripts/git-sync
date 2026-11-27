@@ -1,89 +1,289 @@
 #!/usr/bin/env bash
 
 # Application: Git-Sync
-# Description: Synchronize all local branches by fetching remotes and perform fast-forwarding
-# Uage: git sync
+# Description: Fetch remotes and fast-forward every local branch to its upstream
+# Usage: git sync [options]   (see git sync -h)
+# Requires: git 2.23+ (bash 3.2 compatible)
 
-GREEN=32
-YELLOW=33
+set -uo pipefail
 
-progress_bar() {
-    length=$1
-    basecolor=$2
-    barcolor=$3
-    value=$4
-    maxvalue=$5
+usage() {
+    cat <<'EOF'
+usage: git sync [-h] [-n] [-q] [--no-fetch] [-r REMOTE]...
 
-    percent=$((value * 100 / maxvalue))
-    bars=$((percent * length / 100))
+Fetch remotes (with --prune) and fast-forward every local branch to its upstream.
+Branches checked out in a worktree are fast-forwarded with "git merge --ff-only",
+all others are moved without touching any worktree. Branches that are ahead of
+or have diverged from their upstream are never changed, only reported.
 
-    LINE="\r\e[0;33m > Progress \e[0m"
-    LINE="$LINE\e[0;${basecolor}m[\e[0m"
-    for bar in $(seq "$length"); do
-        if [ "$bar" -gt "$bars" ]; then
-            LINE="$LINE "
-        else
-            LINE="$LINE\e[0;${barcolor}m#\e[0m"
-        fi
-    done
-    LINE="$LINE\e[0;${basecolor}m]\e[0m"
-    LINE="$LINE\e[0;33m \e[0m"
-    echo -en "$LINE"
+options:
+  -h, --help            Show this help and exit.
+  -n, --dry-run         Fetch, then only report what would be fast-forwarded.
+  -q, --quiet           Only print errors.
+      --no-fetch        Don't fetch; use the remote state already known locally.
+  -r, --remote REMOTE   Only fetch REMOTE and only sync branches tracking it.
+                        Can be given more than once.
+
+output:
+  [!] updated           Fast-forwarded (old..new and number of commits)
+  [+] ahead             Local commits not pushed yet
+  [W] diverged          Local and upstream both have new commits
+  [W] upstream gone     The upstream branch was deleted; a cleanup candidate
+  [E] failed            Fast-forward failed, e.g. local changes in the way
+  Up-to-date branches and branches without upstream only appear in the summary.
+
+examples:
+  git sync                  Fetch all remotes and fast-forward all branches
+  git sync -n               Show what would be fast-forwarded
+  git sync -r origin        Only fetch and sync branches tracking origin
+
+Exit status is 0 on success, 1 if fetching or a fast-forward failed and 2 on
+invalid usage. Colors and the progress bar are disabled when output is not a
+terminal; colors also when NO_COLOR is set.
+Note: "git sync --help" makes git look for a man page; use "git sync -h".
+EOF
 }
 
-curbranch=$(git rev-parse --abbrev-ref HEAD)
+# --- output helpers ---------------------------------------------------------
 
-git fetch --all --prune &>/dev/null
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET=$'\033[0m' C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m' C_AQUA=$'\033[36m' C_DIM=$'\033[90m'
+else
+    C_RESET="" C_RED="" C_GREEN="" C_YELLOW="" C_AQUA="" C_DIM=""
+fi
 
-count=1
-maxcount=0
-for branch in $(git for-each-ref refs/heads --format="%(refname:short)"); do
-    maxcount=$((maxcount + 1))
-done
+progress_shown=0
 
-whitespace="                                 "
-
-for branch in $(git for-each-ref refs/heads --format="%(refname:short)"); do
-    progress_bar 20 $YELLOW $GREEN $count $maxcount
-
-    # Skip branches without an upstream
-    if git rev-parse --verify --quiet "$branch@{u}" >/dev/null; then
-        upstream=$(git rev-parse --abbrev-ref "$branch@{u}")
-        if [ "$branch" = "$curbranch" ]; then
-            b1="$(git log -n 1 --pretty=format:"%H" "$branch" 2>/dev/null)"
-            b2="$(git log -n 1 --pretty=format:"%H" "$branch@{u}" 2>/dev/null)"
-            if [ -n "$b1" ] && [ -n "$b2" ] && [ "$b1" != "$b2" ]; then
-                echo -en "\e[0;33m: Fast forwarding '$branch' ... \e[0m"
-                if git merge --ff-only "$branch@{u}" &>/dev/null; then
-                    echo -en "\r\e[0;33m > Fast forwarding '$branch' ... \e[0m"
-                    echo -e "\e[0;32msuccess\e[0m$whitespace"
-                else
-                    echo -en "\r\e[0;33m > Fast forwarding '$branch' ... \e[0m"
-                    echo -e "\e[0;31mfailure\e[0m$whitespace"
-                fi
-            fi
-        else
-            b1="$(git log -n 1 --pretty=format:"%H" "$branch" 2>/dev/null)"
-            b2="$(git log -n 1 --pretty=format:"%H" "$branch@{u}" 2>/dev/null)"
-            b1t="$(git log -n 1 --pretty=format:"%at" "$branch" 2>/dev/null)"
-            b2t="$(git log -n 1 --pretty=format:"%at" "$branch@{u}" 2>/dev/null)"
-            if [ -n "$b1" ] && [ -n "$b2" ] && [ "$b1" != "$b2" ]; then
-                echo -en "\e[0;33m: Fast forwarding '$branch' ... \e[0m"
-                if [ "$b1t" -lt "$b2t" ]; then
-                    if git fetch . "$upstream:$branch" &>/dev/null; then
-                        echo -en "\r\e[0;33m > Fast forwarding '$branch' ... \e[0m"
-                        echo -e "\e[0;32msuccess\e[0m$whitespace"
-                    else
-                        echo -en "\r\e[0;33m > Fast forwarding '$branch' ... \e[0m"
-                        echo -e "\e[0;31mfailure\e[0m$whitespace"
-                    fi
-                else
-                    echo -en "\r\e[0;33m > Fast forwarding '$branch' ... \e[0m"
-                    echo -e "\e[0;34mskipped\e[0m$whitespace"
-                fi
-            fi
-        fi
+clear_progress() {
+    if [ "$progress_shown" = 1 ]; then
+        printf '\r\033[K'
+        progress_shown=0
     fi
-    count=$((count + 1))
+}
+
+out() {
+    [ "$quiet" = 1 ] && return 0
+    clear_progress
+    printf '%s\n' "$*"
+}
+
+info() { out "[${C_AQUA}+${C_RESET}] $*"; }
+success() { out "[${C_GREEN}!${C_RESET}] $*"; }
+warn() { out "[${C_YELLOW}W${C_RESET}] $*"; }
+
+error() {
+    clear_progress
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+        printf '[\033[31mE\033[0m] %s\n' "$*" >&2
+    else
+        printf '[E] %s\n' "$*" >&2
+    fi
+}
+
+# Print command output indented below a message (stderr).
+details() {
+    [ -n "$1" ] && printf '%s\n' "$1" | sed -e '/^Fetching /d' -e '/^[[:space:]]*$/d' | head -n 5 | sed 's/^/      /' >&2
+    return 0
+}
+
+die() {
+    error "$1"
+    exit 1
+}
+
+usage_error() {
+    error "$1"
+    printf "    Run 'git sync -h' for usage.\n" >&2
+    exit 2
+}
+
+progress() { # current total label
+    [ "$show_progress" = 1 ] || return 0
+    local width=20 filled bar
+    filled=$(($1 * width / $2))
+    bar=$(printf '%*s' "$filled" '' | tr ' ' '#')$(printf '%*s' $((width - filled)) '')
+    printf '\r\033[K%s[%s]%s %d/%d %s' "$C_YELLOW" "$bar" "$C_RESET" "$1" "$2" "$3"
+    progress_shown=1
+}
+
+plural() { # count singular plural
+    if [ "$1" = 1 ]; then printf '%s %s' "$1" "$2"; else printf '%s %s' "$1" "$3"; fi
+}
+
+# --- arguments --------------------------------------------------------------
+
+dry_run=0
+quiet=0
+fetch=1
+remotes=()
+
+while [ $# -gt 0 ]; do
+    case $1 in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    -n | --dry-run) dry_run=1 ;;
+    -q | --quiet) quiet=1 ;;
+    --no-fetch) fetch=0 ;;
+    -r | --remote)
+        [ $# -ge 2 ] || usage_error "Option $1 needs a value."
+        remotes+=("$2")
+        shift
+        ;;
+    --remote=*) remotes+=("${1#*=}") ;;
+    *) usage_error "Unknown argument '$1'." ;;
+    esac
+    shift
 done
-echo ""
+
+show_progress=0
+[ -t 1 ] && [ "$quiet" = 0 ] && show_progress=1
+
+git rev-parse --git-dir >/dev/null 2>&1 || die "Not inside a git repository."
+current_wt=$(git rev-parse --show-toplevel 2>/dev/null || true)
+
+if [ ${#remotes[@]} -gt 0 ]; then
+    known=$(git remote)
+    for r in "${remotes[@]}"; do
+        printf '%s\n' "$known" | grep -qxF -- "$r" || die "Unknown remote '$r'. Known remotes: $(echo $known)"
+    done
+fi
+
+status=0
+
+# --- fetch ------------------------------------------------------------------
+
+if [ "$fetch" = 1 ]; then
+    if [ "$show_progress" = 1 ]; then
+        printf '%sFetching ...%s' "$C_DIM" "$C_RESET"
+        progress_shown=1
+    fi
+    if [ ${#remotes[@]} -gt 0 ]; then
+        fetch_args=(--multiple --prune "${remotes[@]}")
+    else
+        fetch_args=(--all --prune)
+    fi
+    if ! fetch_out=$(git fetch "${fetch_args[@]}" 2>&1); then
+        error "Fetch failed; continuing with the remote state already known locally:"
+        # Show only the errors, not the progress of remotes that worked.
+        details "$(printf '%s\n' "$fetch_out" | grep -E '^(fatal|error): ' || printf '%s' "$fetch_out")"
+        status=1
+    fi
+fi
+
+# --- collect branches -------------------------------------------------------
+
+# Fields are separated by \x1f so empty fields survive "read".
+refs=$(git for-each-ref refs/heads \
+    --format='%(refname:lstrip=2)%1f%(upstream)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(worktreepath)') ||
+    die "Failed to list local branches."
+
+names=() ups=() up_names=() tracks=() worktrees=()
+width=0
+while IFS=$'\x1f' read -r name up up_name track wt; do
+    [ -n "$name" ] || continue
+    if [ ${#remotes[@]} -gt 0 ]; then
+        match=0
+        for r in "${remotes[@]}"; do
+            case $up in refs/remotes/"$r"/*) match=1 ;; esac
+        done
+        [ "$match" = 1 ] || continue
+    fi
+    names+=("$name") ups+=("$up") up_names+=("$up_name") tracks+=("$track") worktrees+=("$wt")
+    [ ${#name} -gt "$width" ] && width=${#name}
+done <<<"$refs"
+
+total=${#names[@]}
+if [ "$total" = 0 ]; then
+    clear_progress
+    info "No local branches to sync."
+    exit "$status"
+fi
+
+# --- sync -------------------------------------------------------------------
+
+n_updated=0 n_current=0 n_ahead=0 n_diverged=0 n_gone=0 n_none=0 n_failed=0
+
+label() { printf "%-${width}s" "$1"; }
+
+for ((i = 0; i < total; i++)); do
+    name=${names[i]} up=${ups[i]} up_name=${up_names[i]} track=${tracks[i]} wt=${worktrees[i]}
+    progress $((i + 1)) "$total" "$name"
+
+    if [ -z "$up" ]; then
+        n_none=$((n_none + 1))
+        continue
+    fi
+
+    local_sha=$(git rev-parse -q --verify "refs/heads/$name^{commit}")
+    if [ "$track" = gone ] || ! up_sha=$(git rev-parse -q --verify "$up^{commit}"); then
+        warn "$(label "$name")  upstream ${C_YELLOW}gone${C_RESET} ($up_name was deleted)"
+        n_gone=$((n_gone + 1))
+        continue
+    fi
+
+    if [ "$local_sha" = "$up_sha" ]; then
+        n_current=$((n_current + 1))
+    elif git merge-base --is-ancestor "$up_sha" "$local_sha"; then
+        ahead=$(git rev-list --count "$up_sha..$local_sha")
+        info "$(label "$name")  ${C_AQUA}ahead${C_RESET} by $(plural "$ahead" commit commits), not pushed to $up_name"
+        n_ahead=$((n_ahead + 1))
+    elif git merge-base --is-ancestor "$local_sha" "$up_sha"; then
+        behind=$(git rev-list --count "$local_sha..$up_sha")
+        range="${local_sha:0:7}..${up_sha:0:7} ($(plural "$behind" commit commits))"
+        if [ "$dry_run" = 1 ]; then
+            info "$(label "$name")  ${C_GREEN}would update${C_RESET} $range"
+            n_updated=$((n_updated + 1))
+            continue
+        fi
+        rc=0
+        if [ -n "$wt" ]; then
+            result=$(git -C "$wt" merge --ff-only -q "$up" 2>&1) || rc=$?
+        else
+            result=$(git update-ref -m "git-sync: fast-forward to $up_name" "refs/heads/$name" "$up_sha" "$local_sha" 2>&1) || rc=$?
+        fi
+        if [ "$rc" = 0 ]; then
+            success "$(label "$name")  ${C_GREEN}updated${C_RESET} $range"
+            n_updated=$((n_updated + 1))
+        else
+            reason=$(printf '%s\n' "$result" | sed -E '1!d; s/^(error|fatal): //')
+            where=""
+            [ -n "$wt" ] && [ "$wt" != "$current_wt" ] && where=" in worktree $wt"
+            error "$(label "$name")  ${C_RED}failed${C_RESET} to fast-forward$where: ${reason:-unknown error}"
+            details "$(printf '%s\n' "$result" | sed 1d)"
+            n_failed=$((n_failed + 1))
+            status=1
+        fi
+    else
+        ahead=$(git rev-list --count "$up_sha..$local_sha")
+        behind=$(git rev-list --count "$local_sha..$up_sha")
+        warn "$(label "$name")  ${C_YELLOW}diverged${C_RESET} from $up_name (ahead $ahead, behind $behind)"
+        n_diverged=$((n_diverged + 1))
+    fi
+done
+
+# --- summary ----------------------------------------------------------------
+
+parts=()
+if [ "$dry_run" = 1 ]; then
+    [ "$n_updated" -gt 0 ] && parts+=("$n_updated to update")
+else
+    [ "$n_updated" -gt 0 ] && parts+=("$n_updated updated")
+fi
+[ "$n_current" -gt 0 ] && parts+=("$n_current up to date")
+[ "$n_ahead" -gt 0 ] && parts+=("$n_ahead ahead")
+[ "$n_diverged" -gt 0 ] && parts+=("$n_diverged diverged")
+[ "$n_gone" -gt 0 ] && parts+=("$n_gone upstream gone")
+[ "$n_none" -gt 0 ] && parts+=("$n_none without upstream")
+[ "$n_failed" -gt 0 ] && parts+=("${C_RED}$n_failed failed${C_RESET}")
+
+summary=""
+for p in "${parts[@]}"; do
+    summary="${summary:+$summary, }$p"
+done
+clear_progress
+[ "$dry_run" = 1 ] && summary="$summary (dry run)"
+info "$(plural "$total" branch branches): $summary"
+
+exit "$status"
