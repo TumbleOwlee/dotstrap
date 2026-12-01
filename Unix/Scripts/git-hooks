@@ -162,7 +162,10 @@ fi
 info() { printf '[%s+%s] %s\n' "$C_AQUA" "$C_RESET" "$*"; }
 success() { printf '[%s!%s] %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 warn() { printf '[%sW%s] %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
-verbose() { [ "$verbose" = 1 ] && printf '    %s\n' "$*"; return 0; }
+verbose() {
+    [ "$verbose" = 1 ] && printf '    %s\n' "$*"
+    return 0
+}
 
 error() {
     if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -309,7 +312,7 @@ do_install() {
 
     generated=$(hook_wrapper)
     if [ ! -f "$WRAPPER" ] || [ "$(cat "$WRAPPER")" != "$generated" ]; then
-        printf '%s\n' "$generated" >"$WRAPPER" && chmod +x "$WRAPPER" ||
+        { printf '%s\n' "$generated" >"$WRAPPER" && chmod +x "$WRAPPER"; } ||
             die "Failed to write $(rel "$WRAPPER")."
         verbose "Wrote $(rel "$WRAPPER")"
     fi
@@ -329,7 +332,7 @@ do_install() {
             ! ask "$(rel "$target") exists and differs from the clang-format hook. Replace it?" n; then
             warn "Kept existing $(rel "$target"); use --force to replace it."
         else
-            printf '%s\n' "$generated" >"$target" && chmod +x "$target" ||
+            { printf '%s\n' "$generated" >"$target" && chmod +x "$target"; } ||
                 die "Failed to write $(rel "$target")."
             success "Installed clang-format pre-commit hook as $(rel "$target")"
         fi
@@ -415,6 +418,7 @@ remove_generated() {
     if rmdir "$GIT_HOOK_DIR" 2>/dev/null; then
         success "Removed empty $(rel "$GIT_HOOK_DIR")/"
     else
+        # shellcheck disable=SC2012 # the names are only shown
         left=$(cd "$GIT_HOOK_DIR" && ls -A | head -n 5 | tr '\n' ' ')
         info "Kept $(rel "$GIT_HOOK_DIR")/ because it is not empty: ${left% }"
     fi

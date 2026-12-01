@@ -124,6 +124,7 @@ nargs=${#args[@]}
 
 # Show $config with ~ for readability.
 config_name() {
+    # shellcheck disable=SC2088 # the tilde is only shown
     case $config in
     "$HOME"/*) printf '~/%s' "${config#"$HOME"/}" ;;
     *) printf '%s' "$config" ;;
@@ -139,6 +140,7 @@ FIN_FILE_NAME=$(config_name)
 # (entries 1..n), keeps every line in L and sets fmt: 0 empty, 1 old, 2 current.
 # save(out) writes the current format, leaving out entries in DROP and
 # appending ADD_LINE. awk runs with LC_ALL=C, so width() counts UTF-8 characters.
+# shellcheck disable=SC2016 # awk code
 lib='
 BEGIN {
     FACTOR["weekly"] = 52 / 12; FACTOR["biweekly"] = 26 / 12; FACTOR["monthly"] = 1

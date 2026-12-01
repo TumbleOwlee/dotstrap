@@ -183,6 +183,7 @@ done
 
 # Stage 1: combine local and remote branches, apply filters and compute the
 # cells. The first output column is the unix time, used for sorting.
+# shellcheck disable=SC2016 # awk code
 combine='
 BEGIN {
     FS = OFS = "\t"
@@ -246,6 +247,7 @@ END {
 }'
 
 # Stage 2: render the sorted rows as a table, followed by a legend and summary.
+# shellcheck disable=SC2016 # awk code
 render='
 function rep(s, n,   r) { r = ""; while (n-- > 0) r = r s; return r }
 function border(l, h, m, r,   i, s) {
