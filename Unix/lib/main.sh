@@ -244,7 +244,7 @@ function choose_modules {
         fi
         _installable "$name" || continue
         names+=("$name")
-        LABELS+=("$(printf '%-11s' "$name")")
+        LABELS+=("$(printf '%-17s' "$name")")
         HINTS+=("${M_DESC[$name]:-}")
         if has_flag "$name" optional; then
             CHECKED+=(0)
@@ -351,7 +351,7 @@ function print_list {
         has_flag "$name" required && kind+=" (required)"
         has_flag "$name" optional && kind+=" (off by default)"
         has_flag "$name" no-minimal && kind+=" (not with --minimal)"
-        printf '%-12s %s%s\n' "$name" "${M_DESC[$name]:-}" "$kind"
+        printf '%-18s %s%s\n' "$name" "${M_DESC[$name]:-}" "$kind"
     done
 }
 
@@ -359,7 +359,7 @@ function print_plan {
     local name i=0
     for name in "${ORDER[@]}"; do
         i=$((i + 1))
-        printf '%3d. %-12s %s\n' "$i" "$name" "${M_PKGS[$name]:+packages:${M_PKGS[$name]}}"
+        printf '%3d. %-18s %s\n' "$i" "$name" "${M_PKGS[$name]:+packages:${M_PKGS[$name]}}"
     done
 }
 

@@ -38,6 +38,7 @@ function pkg_name {
     fd) deb=fd-find ;;
     python) deb=python3 ;;
     pipx) arch=python-pipx ;;
+    ssh) arch=openssh ;;
     docker) deb=docker.io ;;
     compose)
         arch=docker-compose deb=docker-compose-v2

@@ -11,3 +11,11 @@ function claude_install {
     fi
     add_command_to_path claude
 }
+
+# Return 0 if a plugin is installed in the user scope: claude_has_plugin <id>
+function claude_has_plugin {
+    claude plugin list --json | python3 -c '
+import json, sys
+sys.exit(not any(p.get("id") == sys.argv[1] and p.get("scope") == "user" for p in json.load(sys.stdin)))
+' "$1"
+}

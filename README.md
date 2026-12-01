@@ -74,6 +74,7 @@ If you are behind a proxy, set `http_proxy` and `https_proxy`. Offline installat
 | `claude` | [Claude Code](https://claude.com/claude-code) via the native installer (`~/.local/bin/claude`, updates itself) |
 | `rtk` | [rtk](https://github.com/rtk-ai/rtk) in `~/.local/bin` and its global Claude Code hook (`rtk init -g`) |
 | `caveman` | [caveman](https://github.com/JuliusBrussee/caveman) as Claude Code plugin in the user scope. Needs `claude` |
+| `mattpocock-skills` | [mattpocock-skills](https://github.com/anthropics/claude-plugins-official) as Claude Code plugin in the user scope. Needs `claude` |
 | `scripts` | `git-sync`, `git-check`, `git-hooks`, `dbg`, `finance`, `win-move` in `~/.local/bin` |
 | `yay` | Arch only. `base-devel` and `yay` (built from the AUR, as a temporary build user when running as root) |
 | `desktop` | Arch only, off by default. See [Desktop Environment](#desktop-environment-bspwm-arch) |
@@ -134,7 +135,7 @@ Further build arguments are `DEV_USER`, `DEV_UID`, `DEV_GID` (default 1000) and 
 
 The image uses `setup.sh --minimal`, which also works outside of Docker:
 
-* Leaves out `alacritty`, `caveman`, `claude`, `docker`, `fonts`, `mise`, `rtk`, `rust-cross` and `yay` unless they are given with `--include`.
+* Leaves out `alacritty`, `caveman`, `claude`, `docker`, `fonts`, `mattpocock-skills`, `mise`, `rtk`, `rust-cross` and `yay` unless they are given with `--include`.
 * Installs no recommended apt packages and only the minimal rust profile with the components of the `rust` module.
 * Wipes the system wide package caches (apt lists and archives, or the pacman cache and sync database) and removes the log after a successful run. On a real machine this also removes the packages pacman could roll back to.
 
