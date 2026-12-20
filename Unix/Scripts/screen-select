@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Interactive menu to start a new screen session or attach to an existing one.
+# Sessions that are already attached are shown in gray and cannot be selected.
+
+die() {
+    echo "${0##*/}: $1" >&2
+    exit 1
+}
+
+case "${1:-}" in
+    "") ;;
+    -h | --help)
+        echo "Usage: ${0##*/}"
+        echo "Keys: up/down or k/j to move, Enter to select, q or Esc to quit"
+        exit 0
+        ;;
+    *)
+        echo "Usage: ${0##*/}" >&2
+        exit 2
+        ;;
+esac
+
+command -v screen >/dev/null || die "screen is not installed"
+[[ -t 0 && -t 1 ]] || die "a terminal is required"
+[[ -z ${STY:-} ]] || die "already inside the screen session $STY"
+
+# Menu items, index 0 is always "New session"
+labels=("New session")
+sessions=("")
+selectable=(1)
+
+# Lines look like "<tab>1234.name<tab>(Detached)". Some versions add a date column.
+# The state can also be "Multi, detached". Dead and unreachable sessions are skipped.
+re=$'^\t([0-9]+\\.[^\t]*)\t.*\\(([^()]*)\\)'
+while IFS= read -r line; do
+    [[ $line =~ $re ]] || continue
+    session=${BASH_REMATCH[1]}
+    case "${BASH_REMATCH[2],,}" in
+        *detached) selectable+=(1) state=detached ;;
+        *attached) selectable+=(0) state=attached ;;
+        *) continue ;;
+    esac
+    sessions+=("$session")
+    labels+=("$session ($state)")
+done < <(screen -ls)
+
+count=${#labels[@]}
+max_visible=5
+selected=0
+top=0
+height=0 # lines between the top of the menu and the cursor
+
+# Move the cursor to the top of the menu and erase it
+erase_menu() {
+    ((height == 0)) || printf '\e[%dA' "$height"
+    printf '\r\e[J'
+    height=0
+}
+
+# Leave the menu on the screen and continue below it
+restore_terminal() {
+    printf '\r\n\e[?25h' # show the cursor
+}
+
+draw() {
+    local rows cols visible i text line menu lines=3 first last
+    read -r rows cols < <(stty size)
+    ((rows > 0 && cols > 0)) || rows=24 cols=80
+
+    visible=$((rows - 4))
+    ((visible <= max_visible)) || visible=$max_visible
+    ((visible >= 1)) || visible=1
+
+    # Scroll so that the selected item stays visible. Also show the attached
+    # sessions next to it, because the selection can never move onto them.
+    first=$selected last=$selected
+    while ((first > 0 && !selectable[first - 1])); do first=$((first - 1)); done
+    while ((last < count - 1 && !selectable[last + 1])); do last=$((last + 1)); done
+    ((first >= top)) || top=$first
+    ((last < top + visible)) || top=$((last - visible + 1))
+    ((selected >= top)) || top=$selected
+    ((selected < top + visible)) || top=$((selected - visible + 1))
+    ((top + visible <= count)) || top=$((count > visible ? count - visible : 0))
+
+    text="Select a screen session ($((selected + 1))/$count)"
+    printf -v menu '\e[1m%s\e[0m\r\n\r\n' "${text:0:cols-1}"
+    for ((i = top; i < count && i < top + visible; i++)); do
+        text="  ${labels[i]}"
+        ((i != selected)) || text="> ${labels[i]}"
+        text=${text:0:cols-1}
+        if ((i == selected)); then
+            printf -v line '\e[7m%s\e[0m\r\n' "$text"
+        elif ((selectable[i])); then
+            printf -v line '%s\r\n' "$text"
+        else
+            printf -v line '\e[90m%s\e[0m\r\n' "$text"
+        fi
+        menu+=$line
+        lines=$((lines + 1))
+    done
+    text="Up/Down: move  Enter: select  q: quit"
+    printf -v line '\r\n\e[90m%s\e[0m' "${text:0:cols-1}"
+    menu+=$line
+
+    erase_menu
+    printf '%s' "$menu"
+    height=$lines
+}
+
+# Move the selection to the next selectable item, wrapping around at the ends
+# $1 = 1 (down) or -1 (up)
+move() {
+    while :; do
+        selected=$(((selected + $1 + count) % count))
+        ((selectable[selected])) && break
+    done
+}
+
+trap restore_terminal EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+trap 'resized=1' WINCH
+printf '\e[?25l' # hide the cursor
+
+while :; do
+    resized=0
+    draw
+    # Wait in short intervals, so that a resize is noticed without a key press.
+    # A status above 128 is a timeout, anything else is a closed terminal.
+    until IFS= read -rsn1 -t 0.2 key; do
+        (($? > 128)) || exit 1
+        ((resized == 0)) || continue 2
+    done
+    if [[ $key == $'\e' ]]; then
+        # Arrow keys send two more bytes, a plain Esc does not
+        IFS= read -rsn2 -t 0.1 rest
+        key+=$rest
+    fi
+    case "$key" in
+        $'\e[A' | $'\eOA' | k) move -1 ;;
+        $'\e[B' | $'\eOB' | j) move 1 ;;
+        "") break ;;
+        q | $'\e') exit 0 ;;
+    esac
+done
+
+# exec skips the EXIT trap, so restore the terminal here
+trap - EXIT WINCH
+restore_terminal
+if ((selected == 0)); then
+    exec screen
+fi
+exec screen -r "${sessions[selected]}"
