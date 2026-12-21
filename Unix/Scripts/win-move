@@ -18,8 +18,8 @@ LOCAL_CONF="$HOME/.config/dotstrap/local.conf"
 # Get position by name
 position=$1
 case "$position" in
-    up_left | up_center | up_right | down_left | down_center | down_right) ;;
-    *) usage ;;
+up_left | up_center | up_right | down_left | down_center | down_right) ;;
+*) usage ;;
 esac
 row=${position%%_*}
 column=${position#*_}
@@ -56,7 +56,7 @@ detect_monitor() {
     # Window center
     while IFS='=' read -r key val; do
         case "$key" in
-            X | Y | WIDTH | HEIGHT) [[ $val =~ ^-?[0-9]+$ ]] && printf -v "$key" '%d' "$val" ;;
+        X | Y | WIDTH | HEIGHT) [[ $val =~ ^-?[0-9]+$ ]] && printf -v "$key" '%d' "$val" ;;
         esac
     done < <(xdotool getwindowgeometry --shell "$window_id" 2>/dev/null)
     cx=$((X + WIDTH / 2))
@@ -136,18 +136,18 @@ side_width=$(((display_width - center_width - 4 * padding_x) / 2))
 height=$((display_height - top_bar_height - 3 * padding))
 
 case "$column" in
-    left)
-        width=$side_width
-        x=$((origin_x + padding_x))
-        ;;
-    center)
-        width=$center_width
-        x=$((origin_x + side_width + 2 * padding_x))
-        ;;
-    right)
-        width=$side_width
-        x=$((origin_x + center_width + side_width + 3 * padding_x))
-        ;;
+left)
+    width=$side_width
+    x=$((origin_x + padding_x))
+    ;;
+center)
+    width=$center_width
+    x=$((origin_x + side_width + 2 * padding_x))
+    ;;
+right)
+    width=$side_width
+    x=$((origin_x + center_width + side_width + 3 * padding_x))
+    ;;
 esac
 y=$((origin_y + top_bar_height + padding))
 
